@@ -21,6 +21,7 @@ const api: Api = {
   setPermissionMode: (sessionId, mode) => ipcRenderer.invoke('set-permission-mode', sessionId, mode),
   getRuntime: (sessionId) => ipcRenderer.invoke('get-runtime', sessionId),
   findClaude: () => ipcRenderer.invoke('find-claude'),
+  getUsage: (force) => ipcRenderer.invoke('get-usage', force),
   pickFolder: () => ipcRenderer.invoke('pick-folder'),
   listSlashCommands: (cwd) => ipcRenderer.invoke('list-slash-commands', cwd),
   onSessionEvent: (cb) => {

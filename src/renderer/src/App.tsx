@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   ChatMessage,
   ClaudeSessionInfo,
+  ClaudeUsageSnapshot,
+  ClaudeUsageWindow,
   SessionEvent,
   SessionRuntimeState
 } from '../../shared/types'
@@ -37,6 +39,7 @@ export default function App() {
   const [activeId, setActiveId] = useState<string | null>(null)
   const [prompt, setPrompt] = useState('')
   const [claudePath, setClaudePath] = useState<string | null>(null)
+  const [usage, setUsage] = useState<ClaudeUsageSnapshot | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [showNew, setShowNew] = useState(false)
@@ -90,12 +93,29 @@ export default function App() {
     }
   }, [])
 
+  const refreshUsage = useCallback(async (force = false) => {
+    try {
+      const snap = await window.api.getUsage(force)
+      setUsage(snap)
+    } catch {
+      setUsage(null)
+    }
+  }, [])
+
   useEffect(() => {
     void window.api.findClaude().then(setClaudePath)
     void refreshSessions()
-    const id = setInterval(() => void refreshSessions(), 8000)
-    return () => clearInterval(id)
-  }, [refreshSessions])
+    void refreshUsage()
+    const sessionsTimer = setInterval(() => void refreshSessions(), 8000)
+    const usageTimer = setInterval(() => void refreshUsage(), 60_000)
+    const onFocus = () => void refreshUsage()
+    window.addEventListener('focus', onFocus)
+    return () => {
+      clearInterval(sessionsTimer)
+      clearInterval(usageTimer)
+      window.removeEventListener('focus', onFocus)
+    }
+  }, [refreshSessions, refreshUsage])
 
   useEffect(() => {
     return window.api.onSessionEvent((event: SessionEvent) => {
@@ -105,6 +125,9 @@ export default function App() {
       }
       if (event.type === 'runtime') {
         patchRuntime(event.state.sessionId, event.state)
+        if (event.state.status === 'paused_limit') {
+          void refreshUsage(true)
+        }
         return
       }
       if (event.type === 'message' || event.type === 'tool') {
@@ -123,7 +146,7 @@ export default function App() {
         })
       }
     })
-  }, [refreshSessions, patchRuntime])
+  }, [refreshSessions, patchRuntime, refreshUsage])
 
   useEffect(() => {
     if (!stickToBottom.current || !chatRef.current) return
@@ -399,20 +422,33 @@ export default function App() {
         </div>
 
         <div className="sidebar-footer">
-          <div className="avatar">CC</div>
-          <div style={{ minWidth: 0 }}>
-            <div style={{ color: 'var(--text)' }}>Claude Code Manager</div>
-            <div
-              style={{
-                fontSize: 11,
-                color: 'var(--text-faint)',
-                overflow: 'hidden',
-                textOverflow: 'ellipsis'
-              }}
-            >
-              {claudePath ? 'CLI connected' : 'Claude CLI not found'}
+          <div className="sidebar-footer-brand">
+            <div className="avatar">CC</div>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ color: 'var(--text)' }}>Claude Code Manager</div>
+              <div className="sidebar-footer-status">
+                {claudePath ? 'CLI connected' : 'Claude CLI not found'}
+                {usage?.subscriptionType ? (
+                  <span className="sidebar-footer-plan"> · {formatPlan(usage.subscriptionType)}</span>
+                ) : null}
+              </div>
             </div>
           </div>
+          {usage?.available ? (
+            <div className="usage-panel" title="Claude Code plan usage">
+              {usage.fiveHour ? (
+                <UsageRow label="5h" window={usage.fiveHour} />
+              ) : null}
+              {usage.sevenDay ? (
+                <UsageRow label="7d" window={usage.sevenDay} />
+              ) : null}
+              {usage.sevenDaySonnet && usage.sevenDaySonnet.utilization > 0 ? (
+                <UsageRow label="Sonnet" window={usage.sevenDaySonnet} />
+              ) : null}
+            </div>
+          ) : usage && usage.reason === 'not_logged_in' ? (
+            <div className="usage-panel usage-panel-empty">Sign in via Claude Code to see limits</div>
+          ) : null}
         </div>
       </aside>
 
@@ -721,4 +757,49 @@ function folderName(cwd: string): string {
   if (!cwd) return '—'
   const parts = cwd.replace(/[\\/]+$/, '').split(/[\\/]/)
   return parts[parts.length - 1] || cwd
+}
+
+function formatPlan(plan: string): string {
+  if (!plan) return ''
+  return plan.charAt(0).toUpperCase() + plan.slice(1)
+}
+
+function usageTone(pct: number): 'ok' | 'warn' | 'crit' {
+  if (pct >= 90) return 'crit'
+  if (pct >= 70) return 'warn'
+  return 'ok'
+}
+
+function formatReset(resetsAt: string | null): string {
+  if (!resetsAt) return ''
+  const t = Date.parse(resetsAt)
+  if (Number.isNaN(t)) return ''
+  const ms = t - Date.now()
+  if (ms <= 0) return 'soon'
+  const mins = Math.round(ms / 60_000)
+  if (mins < 60) return `${mins}m`
+  const hours = Math.floor(mins / 60)
+  const rem = mins % 60
+  if (hours < 48) return rem > 0 ? `${hours}h ${rem}m` : `${hours}h`
+  return new Date(t).toLocaleString(undefined, {
+    weekday: 'short',
+    hour: '2-digit',
+    minute: '2-digit'
+  })
+}
+
+function UsageRow({ label, window }: { label: string; window: ClaudeUsageWindow }) {
+  const pct = Math.round(window.utilization)
+  const tone = usageTone(pct)
+  const reset = formatReset(window.resetsAt)
+  return (
+    <div className="usage-row" title={reset ? `Resets in ${reset}` : undefined}>
+      <span className="usage-label">{label}</span>
+      <div className="usage-bar" aria-hidden>
+        <i className={`tone-${tone}`} style={{ width: `${Math.max(2, Math.min(100, pct))}%` }} />
+      </div>
+      <span className={`usage-pct tone-${tone}`}>{pct}%</span>
+      {reset ? <span className="usage-reset">{reset}</span> : null}
+    </div>
+  )
 }

@@ -192,10 +192,29 @@ button {
   border-top: 1px solid var(--border);
   padding: 12px 14px;
   display: flex;
-  align-items: center;
+  flex-direction: column;
   gap: 10px;
   color: var(--text-dim);
   font-size: 13px;
+}
+
+.sidebar-footer-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.sidebar-footer-status {
+  font-size: 11px;
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-footer-plan {
+  color: var(--text-dim);
 }
 
 .avatar {
@@ -207,6 +226,80 @@ button {
   place-items: center;
   font-size: 12px;
   color: var(--text);
+  flex-shrink: 0;
+}
+
+.usage-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.usage-panel-empty {
+  font-size: 11px;
+  color: var(--text-faint);
+  line-height: 1.35;
+}
+
+.usage-row {
+  display: grid;
+  grid-template-columns: 42px 1fr 34px auto;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-faint);
+}
+
+.usage-label {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+}
+
+.usage-bar {
+  height: 3px;
+  border-radius: 99px;
+  background: #2a2a2a;
+  overflow: hidden;
+}
+
+.usage-bar > i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--green);
+}
+
+.usage-bar > i.tone-warn {
+  background: #e6b35a;
+}
+
+.usage-bar > i.tone-crit {
+  background: var(--accent);
+}
+
+.usage-pct {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-dim);
+}
+
+.usage-pct.tone-warn {
+  color: #e6b35a;
+}
+
+.usage-pct.tone-crit {
+  color: var(--accent);
+}
+
+.usage-reset {
+  min-width: 0;
+  max-width: 72px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
 }
 
 .main {

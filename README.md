@@ -2,9 +2,9 @@
 
 [English](#english) · [Русский](#русский)
 
-GUI for managing local [Claude Code](https://code.claude.com) sessions — tabs, chat, model/mode, slash-command picker, and **automatic resume after the 5-hour usage limit**.
+GUI for managing local [Claude Code](https://code.claude.com) sessions — tabs, chat, model/mode, slash-command picker, **plan usage limits**, and **automatic resume after the 5-hour usage limit**.
 
-Works **only through the installed Claude Code CLI**. No Anthropic API keys, no OAuth, no cloud calls from this app. No user chat data stored by the utility.
+Works **only through the installed Claude Code CLI** for chat. Plan usage is read with the same Claude Code login (no separate API keys). No user chat data is stored by this utility.
 
 **Repository:** [github.com/Vascon/ClaudeCodeManager](https://github.com/Vascon/ClaudeCodeManager) · **Releases:** [All versions](https://github.com/Vascon/ClaudeCodeManager/releases)
 
@@ -12,8 +12,8 @@ Works **only through the installed Claude Code CLI**. No Anthropic API keys, no 
 
 | Platform | Download | Status |
 |----------|----------|--------|
-| **Windows x64** (portable) | [ClaudeCodeManager-1.0.0-windows-x64-portable.exe](https://github.com/Vascon/ClaudeCodeManager/releases/download/v1.0.0/ClaudeCodeManager-1.0.0-windows-x64-portable.exe) | Tested |
-| **Linux x64** (`.tar.gz`) | [ClaudeCodeManager-1.0.0-linux-x64.tar.gz](https://github.com/Vascon/ClaudeCodeManager/releases/download/v1.0.0/ClaudeCodeManager-1.0.0-linux-x64.tar.gz) | Needs community testing |
+| **Windows x64** (portable) | [ClaudeCodeManager-1.1.0-windows-x64-portable.exe](https://github.com/Vascon/ClaudeCodeManager/releases/download/v1.1.0/ClaudeCodeManager-1.1.0-windows-x64-portable.exe) | Tested |
+| **Linux x64** (`.tar.gz`) | [ClaudeCodeManager-1.1.0-linux-x64.tar.gz](https://github.com/Vascon/ClaudeCodeManager/releases/download/v1.1.0/ClaudeCodeManager-1.1.0-linux-x64.tar.gz) | Needs community testing |
 
 More formats (AppImage, `.deb`, macOS) can be built from source / CI — see [Releases](https://github.com/Vascon/ClaudeCodeManager/releases) and the build scripts below.
 
@@ -32,13 +32,14 @@ Requires installed & logged-in [Claude Code](https://code.claude.com).
 - Prompts via `claude -p --resume … --input-format stream-json --output-format stream-json`
 - Slash-command menu when typing `/`
 - Model & permission mode restored per session from the transcript
+- **Plan usage limits** in the sidebar (5h / weekly), same data as Claude Code `/usage`
 - **5-hour auto-resume** (per tab, hourglass icon): pause on limit → wait until reset + ~1.5–2 min → continue same session
 - Stop button / `Esc` to cancel the current turn
 
 ### Requirements
 
 - [Claude Code](https://code.claude.com) installed and logged in
-- Node.js 20+ (for development / packaging)
+- Node.js 22.12+ (for development / packaging)
 - OS: Windows 10/11, macOS 12+, or Linux (Ubuntu 22.04+ / Debian-based recommended)
 
 ### Testing status
@@ -88,6 +89,7 @@ Artifacts are written to **`releases/`** locally; published downloads are on [Gi
 - No chat history / credentials / settings written by this app
 - Auto-resume flags are **in-memory only**
 - Transcripts stay in Claude Code’s own files
+- Plan usage is fetched with the existing Claude Code OAuth login (same source as `/usage`)
 
 ### License
 
@@ -108,13 +110,14 @@ You may use, copy, modify, merge, publish, distribute, sublicense, and/or sell t
 - Промпты через локальный CLI (`stream-json`)
 - Меню команд при вводе `/`
 - Model и Mode подтягиваются из транскрипта конкретной сессии
+- **Лимиты плана** в сайдбаре (5h / weekly), как в Claude Code `/usage`
 - **Автовозобновление после 5-часового лимита** (иконка песочных часов на вкладке)
 - Кнопка Stop / `Esc` — отмена текущего хода
 
 ### Требования
 
 - Установленный и авторизованный [Claude Code](https://code.claude.com)
-- Node.js 20+ (для разработки и сборки)
+- Node.js 22.12+ (для разработки и сборки)
 - Windows 10/11, macOS 12+ или Linux (удобнее всего Ubuntu 22.04+ / Debian)
 
 ### Статус тестирования
@@ -158,6 +161,7 @@ npm run pack:all
 - Утилита **не хранит** историю чатов, токены и настройки пользователя
 - Флаги auto-resume только в оперативной памяти
 - Транскрипты остаются у Claude Code
+- Лимиты плана читаются через уже существующий логин Claude Code (тот же источник, что `/usage`)
 
 ### Лицензия
 

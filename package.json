@@ -1,6 +1,6 @@
 {
   "name": "claude-code-manager",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "GUI for managing local Claude Code sessions with 5-hour limit auto-resume",
   "desktopName": "claude-code-manager",
   "main": "./out/main/index.js",

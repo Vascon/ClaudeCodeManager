@@ -39,6 +39,22 @@ export interface RateLimitInfo {
   raw?: Record<string, unknown>
 }
 
+/** Plan quota window from Claude Code / Anthropic OAuth usage API (0–100%). */
+export interface ClaudeUsageWindow {
+  utilization: number
+  resetsAt: string | null
+}
+
+export interface ClaudeUsageSnapshot {
+  available: boolean
+  reason: 'not_logged_in' | 'unauthorized' | 'fetch_failed' | null
+  subscriptionType: string | null
+  fiveHour: ClaudeUsageWindow | null
+  sevenDay: ClaudeUsageWindow | null
+  sevenDaySonnet: ClaudeUsageWindow | null
+  fetchedAt: string
+}
+
 export interface SessionRuntimeState {
   sessionId: string
   status: SessionStatus
@@ -82,6 +98,7 @@ export interface Api {
   setPermissionMode: (sessionId: string, mode: string) => Promise<SessionRuntimeState>
   getRuntime: (sessionId: string) => Promise<SessionRuntimeState | null>
   findClaude: () => Promise<string | null>
+  getUsage: (force?: boolean) => Promise<ClaudeUsageSnapshot>
   pickFolder: () => Promise<string | null>
   listSlashCommands: (cwd?: string) => Promise<SlashCommand[]>
   onSessionEvent: (cb: (payload: SessionEvent) => void) => () => void

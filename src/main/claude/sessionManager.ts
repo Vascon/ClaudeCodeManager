@@ -13,6 +13,7 @@ import { readTranscriptMessages } from './transcriptReader'
 import { SessionRunner, isLocalSlashCommand } from './sessionRunner'
 import { findClaudeExecutable } from './finder'
 import { discoverSlashCommands } from './slashDiscovery'
+import { getClaudeUsage } from './usageService'
 
 export class SessionManager {
   private runners = new Map<string, SessionRunner>()
@@ -45,6 +46,10 @@ export class SessionManager {
 
   async findClaude(): Promise<string | null> {
     return findClaudeExecutable()
+  }
+
+  async getUsage(force = false) {
+    return getClaudeUsage(force)
   }
 
   async pickFolder(): Promise<string | null> {
