@@ -8,6 +8,8 @@ Works **only through the installed Claude Code CLI** for chat. Plan usage is rea
 
 **Repository:** [github.com/Vascon/ClaudeCodeManager](https://github.com/Vascon/ClaudeCodeManager) · **Releases:** [All versions](https://github.com/Vascon/ClaudeCodeManager/releases)
 
+![Claude Code Manager screenshot](assets/screenshot.png)
+
 ## Download
 
 | Platform | Download | Status |
