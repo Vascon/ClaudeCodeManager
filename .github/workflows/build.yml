@@ -24,7 +24,7 @@ jobs:
       - run: npm ci
       - run: npm run icons
       - run: npm run build
-      - run: npx electron-builder --win portable --x64
+      - run: npx electron-builder --win portable --x64 --publish never
       - name: Keep portable only
         shell: pwsh
         run: |
@@ -48,7 +48,7 @@ jobs:
       - run: npm ci
       - run: npm run icons
       - run: npm run build
-      - run: npx electron-builder --linux AppImage deb tar.gz --x64
+      - run: npx electron-builder --linux AppImage deb tar.gz --x64 --publish never
       - name: Cleanup intermediates
         run: |
           rm -rf releases/linux-unpacked releases/*.yml releases/*.blockmap || true
@@ -71,7 +71,7 @@ jobs:
       - run: npm ci
       - run: npm run icons
       - run: npm run build
-      - run: CSC_IDENTITY_AUTO_DISCOVERY=false npx electron-builder --mac dmg zip --universal
+      - run: CSC_IDENTITY_AUTO_DISCOVERY=false npx electron-builder --mac dmg zip --universal --publish never
       - name: Cleanup intermediates
         run: |
           rm -rf releases/mac releases/mac-arm64 releases/mac-universal releases/*.yml releases/*.blockmap || true
