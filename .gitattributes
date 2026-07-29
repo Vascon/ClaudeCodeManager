@@ -1,0 +1,18 @@
+# Auto-detect text files and normalize line endings
+* text=auto
+
+# Shell scripts always LF (for Linux/macOS CI)
+*.sh text eol=lf
+
+# Windows scripts CRLF
+*.ps1 text eol=crlf
+
+# Binary
+*.png binary
+*.ico binary
+*.exe binary
+*.AppImage binary
+*.deb binary
+*.dmg binary
+*.gz binary
+*.zip binary

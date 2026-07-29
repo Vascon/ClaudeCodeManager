@@ -1,0 +1,15 @@
+releases/*
+!releases/README.md
+!releases/.gitkeep
+node_modules
+dist
+out
+release
+*.log
+.DS_Store
+.vscode
+.idea
+tsconfig.*.tsbuildinfo
+Thumbs.db
+build/icon-*.png
+build/icon-1024.png
