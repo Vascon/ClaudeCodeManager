@@ -6,7 +6,18 @@ GUI for managing local [Claude Code](https://code.claude.com) sessions — tabs,
 
 Works **only through the installed Claude Code CLI**. No Anthropic API keys, no OAuth, no cloud calls from this app. No user chat data stored by the utility.
 
-**Repository:** [github.com/Vascon/ClaudeCodeManager](https://github.com/Vascon/ClaudeCodeManager)
+**Repository:** [github.com/Vascon/ClaudeCodeManager](https://github.com/Vascon/ClaudeCodeManager) · **Releases:** [All versions](https://github.com/Vascon/ClaudeCodeManager/releases)
+
+## Download
+
+| Platform | Download | Status |
+|----------|----------|--------|
+| **Windows x64** (portable) | [ClaudeCodeManager-1.0.0-windows-x64-portable.exe](https://github.com/Vascon/ClaudeCodeManager/releases/download/v1.0.0/ClaudeCodeManager-1.0.0-windows-x64-portable.exe) | Tested |
+| **Linux x64** (`.tar.gz`) | [ClaudeCodeManager-1.0.0-linux-x64.tar.gz](https://github.com/Vascon/ClaudeCodeManager/releases/download/v1.0.0/ClaudeCodeManager-1.0.0-linux-x64.tar.gz) | Needs community testing |
+
+More formats (AppImage, `.deb`, macOS) can be built from source / CI — see [Releases](https://github.com/Vascon/ClaudeCodeManager/releases) and the build scripts below.
+
+Requires installed & logged-in [Claude Code](https://code.claude.com).
 
 ---
 
@@ -35,18 +46,6 @@ Works **only through the installed Claude Code CLI**. No Anthropic API keys, no 
 **Only the Windows portable build has been tested** by the author so far.
 
 Linux and macOS packages can be built (see scripts / GitHub Actions), but they have **not** been verified on real machines yet. If you try Claude Code Manager on **macOS** or **Linux**, please [open an issue](https://github.com/Vascon/ClaudeCodeManager/issues) and share what worked or what broke — that feedback is very welcome.
-
-### Download (binaries)
-
-Prebuilt files are produced under [`releases/`](./releases/) when you run the build scripts (or attach them to a [GitHub Release](https://github.com/Vascon/ClaudeCodeManager/releases)).
-
-| Platform | Artifact | Notes |
-|----------|----------|--------|
-| Windows x64 | `ClaudeCodeManager-*-windows-x64-portable.exe` | Tested |
-| Linux x64 | `ClaudeCodeManager-*-linux-x64.tar.gz` | Built; needs community testing |
-| Linux AppImage | `ClaudeCodeManager-*-linux-*.AppImage` | Build on Linux / CI; needs testing |
-| Ubuntu / Debian `.deb` | `ClaudeCodeManager-*-linux-*.deb` | Build on Linux / CI; needs testing |
-| macOS | `ClaudeCodeManager-*-macos-*.dmg` / `.zip` | Build on Mac / CI; needs testing |
 
 ### Development
 
@@ -82,7 +81,7 @@ npm run pack:mac
 npm run pack:all
 ```
 
-Artifacts are written to **`releases/`** (gitignored binaries — upload them to GitHub Releases).
+Artifacts are written to **`releases/`** locally; published downloads are on [GitHub Releases](https://github.com/Vascon/ClaudeCodeManager/releases).
 
 ### Privacy
 
@@ -124,18 +123,6 @@ You may use, copy, modify, merge, publish, distribute, sublicense, and/or sell t
 
 Пакеты для Linux и macOS можно собрать (скрипты / GitHub Actions), но на реальных машинах они **ещё не проверялись**. Если вы запускаете Claude Code Manager на **macOS** или **Linux**, пожалуйста [напишите в Issues](https://github.com/Vascon/ClaudeCodeManager/issues), что сработало или где сломалось — буду рад обратной связи.
 
-### Скачать (сборки)
-
-Готовые файлы появляются в [`releases/`](./releases/) после скриптов сборки (их же удобно прикреплять к [GitHub Release](https://github.com/Vascon/ClaudeCodeManager/releases)).
-
-| Платформа | Файл | Заметки |
-|-----------|------|---------|
-| Windows x64 | `ClaudeCodeManager-*-windows-x64-portable.exe` | Протестировано |
-| Linux x64 | `ClaudeCodeManager-*-linux-x64.tar.gz` | Собрано; нужны тесты сообщества |
-| Linux AppImage | `ClaudeCodeManager-*-linux-*.AppImage` | Сборка на Linux / CI; нужны тесты |
-| Ubuntu / Debian `.deb` | `ClaudeCodeManager-*-linux-*.deb` | Сборка на Linux / CI; нужны тесты |
-| macOS | `ClaudeCodeManager-*-macos-*.dmg` / `.zip` | Сборка на Mac / CI; нужны тесты |
-
 ### Разработка
 
 ```bash
@@ -164,7 +151,7 @@ npm run pack:mac
 npm run pack:all
 ```
 
-Артефакты — в **`releases/`** (бинарники в git не коммитятся; загружайте их в GitHub Releases).
+Артефакты локально — в **`releases/`**; готовые загрузки — на [GitHub Releases](https://github.com/Vascon/ClaudeCodeManager/releases).
 
 ### Приватность
 
