@@ -14,8 +14,8 @@ Works **only through the installed Claude Code CLI** for chat. Plan usage is rea
 
 | Platform | Download | Status |
 |----------|----------|--------|
-| **Windows x64** (portable) | [ClaudeCodeManager-1.1.0-windows-x64-portable.exe](https://github.com/Vascon/ClaudeCodeManager/releases/download/v1.1.0/ClaudeCodeManager-1.1.0-windows-x64-portable.exe) | Tested |
-| **Linux x64** (`.tar.gz`) | [ClaudeCodeManager-1.1.0-linux-x64.tar.gz](https://github.com/Vascon/ClaudeCodeManager/releases/download/v1.1.0/ClaudeCodeManager-1.1.0-linux-x64.tar.gz) | Needs community testing |
+| **Windows x64** (portable) | [ClaudeCodeManager-1.2.0-windows-x64-portable.exe](https://github.com/Vascon/ClaudeCodeManager/releases/download/v1.2.0/ClaudeCodeManager-1.2.0-windows-x64-portable.exe) | Tested |
+| **Linux x64** (`.tar.gz`) | [ClaudeCodeManager-1.2.0-linux-x64.tar.gz](https://github.com/Vascon/ClaudeCodeManager/releases/download/v1.2.0/ClaudeCodeManager-1.2.0-linux-x64.tar.gz) | Needs community testing |
 
 More formats (AppImage, `.deb`, macOS) can be built from source / CI — see [Releases](https://github.com/Vascon/ClaudeCodeManager/releases) and the build scripts below.
 
@@ -33,10 +33,15 @@ Requires installed & logged-in [Claude Code](https://code.claude.com).
 - Tabbed UI similar to the Claude app
 - Prompts via `claude -p --resume … --input-format stream-json --output-format stream-json`
 - Slash-command menu when typing `/`
+- Model picker (primary + more models) and Fast mode
+- Interactive AskUserQuestion / permission prompts in the UI
+- Right-click to delete a session from Recents
 - Model & permission mode restored per session from the transcript
 - **Plan usage limits** in the sidebar (5h / weekly), same data as Claude Code `/usage`
 - **5-hour auto-resume** (per tab, hourglass icon): pause on limit → wait until reset + ~1.5–2 min → continue same session
+- Fast startup with skeleton loading while sessions/usage load
 - Stop button / `Esc` to cancel the current turn
+- Unit tests (`npm test`) run in CI before packaging
 
 ### Requirements
 
@@ -57,6 +62,7 @@ git clone https://github.com/Vascon/ClaudeCodeManager.git
 cd ClaudeCodeManager
 npm install
 npm run icons
+npm test
 npm run dev
 ```
 
@@ -111,10 +117,15 @@ You may use, copy, modify, merge, publish, distribute, sublicense, and/or sell t
 - Вкладки и интерфейс в духе приложения Claude
 - Промпты через локальный CLI (`stream-json`)
 - Меню команд при вводе `/`
+- Выбор модели (основные + more models) и Fast mode
+- Интерактивные AskUserQuestion / permission-запросы в UI
+- Удаление сессии правым кликом в Recents
 - Model и Mode подтягиваются из транскрипта конкретной сессии
 - **Лимиты плана** в сайдбаре (5h / weekly), как в Claude Code `/usage`
 - **Автовозобновление после 5-часового лимита** (иконка песочных часов на вкладке)
+- Быстрый старт со skeleton-загрузкой, пока подтягиваются сессии и usage
 - Кнопка Stop / `Esc` — отмена текущего хода
+- Юнит-тесты (`npm test`) в CI перед сборкой пакетов
 
 ### Требования
 
@@ -135,6 +146,7 @@ git clone https://github.com/Vascon/ClaudeCodeManager.git
 cd ClaudeCodeManager
 npm install
 npm run icons
+npm test
 npm run dev
 ```
 

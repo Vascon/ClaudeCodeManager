@@ -53,6 +53,8 @@ export interface ClaudeUsageSnapshot {
   sevenDay: ClaudeUsageWindow | null
   sevenDaySonnet: ClaudeUsageWindow | null
   fetchedAt: string
+  /** True when serving the last successful snapshot after a failed refresh. */
+  stale?: boolean
 }
 
 export interface SessionRuntimeState {
@@ -61,12 +63,57 @@ export interface SessionRuntimeState {
   autoResume: boolean
   model: string | null
   permissionMode: string
+  fastMode: boolean
   tokensLabel: string | null
   durationLabel: string | null
   thinkingLabel: string | null
   rateLimit: RateLimitInfo | null
   resumeAt: string | null
   lastError: string | null
+  pendingPrompt: PendingUserPrompt | null
+}
+
+export interface AskOption {
+  label: string
+  description?: string
+}
+
+export interface AskQuestion {
+  question: string
+  header?: string
+  options: AskOption[]
+  multiSelect?: boolean
+}
+
+/** Claude Code is waiting for a choice (AskUserQuestion) or tool permission. */
+export type PendingUserPrompt =
+  | {
+      kind: 'ask_user_question'
+      requestId: string
+      toolUseId?: string
+      toolName: string
+      questions: AskQuestion[]
+      title?: string
+      description?: string
+    }
+  | {
+      kind: 'permission'
+      requestId: string
+      toolUseId?: string
+      toolName: string
+      input: Record<string, unknown>
+      title?: string
+      description?: string
+      displayName?: string
+    }
+
+export interface PromptDecision {
+  requestId: string
+  behavior: 'allow' | 'deny'
+  /** AskUserQuestion: question text → selected label (or comma-joined / array) */
+  answers?: Record<string, string | string[]>
+  message?: string
+  updatedInput?: Record<string, unknown>
 }
 
 export interface SendPromptRequest {
@@ -77,7 +124,6 @@ export interface SendPromptRequest {
 
 export interface NewSessionRequest {
   cwd: string
-  prompt?: string
   name?: string
   permissionMode?: string
   model?: string
@@ -91,11 +137,14 @@ export interface Api {
   openSession: (session: ClaudeSessionInfo, autoResume?: boolean) => Promise<SessionRuntimeState>
   closeSession: (sessionId: string) => Promise<void>
   sendPrompt: (req: SendPromptRequest) => Promise<void>
+  respondToPrompt: (sessionId: string, decision: PromptDecision) => Promise<SessionRuntimeState | null>
   cancelTurn: (sessionId: string) => Promise<SessionRuntimeState | null>
   newSession: (req: NewSessionRequest) => Promise<SessionRuntimeState>
+  deleteSession: (session: ClaudeSessionInfo) => Promise<void>
   setAutoResume: (sessionId: string, enabled: boolean) => Promise<SessionRuntimeState>
   setModel: (sessionId: string, model: string | null) => Promise<SessionRuntimeState>
   setPermissionMode: (sessionId: string, mode: string) => Promise<SessionRuntimeState>
+  setFastMode: (sessionId: string, enabled: boolean) => Promise<SessionRuntimeState>
   getRuntime: (sessionId: string) => Promise<SessionRuntimeState | null>
   findClaude: () => Promise<string | null>
   getUsage: (force?: boolean) => Promise<ClaudeUsageSnapshot>
@@ -109,4 +158,5 @@ export type SessionEvent =
   | { type: 'message'; sessionId: string; message: ChatMessage }
   | { type: 'tool'; sessionId: string; message: ChatMessage }
   | { type: 'sessions-changed' }
+  | { type: 'session-remapped'; from: string; to: string; state: SessionRuntimeState }
   | { type: 'log'; sessionId: string | null; text: string }

@@ -1,12 +1,30 @@
 import { ChildProcessWithoutNullStreams, spawn } from 'child_process'
 import { EventEmitter } from 'events'
 import type {
+  AskQuestion,
   ChatMessage,
+  ClaudeUsageSnapshot,
+  PendingUserPrompt,
+  PromptDecision,
   RateLimitInfo,
   SessionRuntimeState,
   SessionStatus
 } from '../../shared/types'
+import { isSessionLimitMessage, parseResetFromLimitText } from '../../shared/sessionLimit'
+import {
+  ALREADY_RESET_RESUME_DELAY_MS,
+  RESUME_RETRY_DELAY_MS,
+  computeResumeAtMs,
+  isResetInPast,
+  makeResumeBufferMs,
+  parseUsageResetsAtMs,
+  pickFutureResetMs,
+  resolveLimitResetMs,
+  shouldReplaceResumeAt,
+  type ResumeSource
+} from '../../shared/limitResume'
 import { findClaudeExecutable } from './finder'
+import { getCachedClaudeUsage, getClaudeUsage } from './usageService'
 
 const RESUME_PROMPT =
   'Continue exactly where you left off. The previous turn was interrupted because a usage limit was reached and has now reset. Do not restart the task from scratch — pick up mid-work using the existing conversation context and finish what was in progress.'
@@ -29,6 +47,8 @@ export interface RunnerOptions {
   autoResume?: boolean
   resumeOnStart?: boolean
   initialPrompt?: string
+  /** True when sessionId is an existing Claude Code session (safe to --resume). */
+  existingSession?: boolean
 }
 
 export class SessionRunner extends EventEmitter {
@@ -39,6 +59,7 @@ export class SessionRunner extends EventEmitter {
   private autoResume: boolean
   private model: string | null = null
   private permissionMode: string
+  private fastMode = false
   private cwd: string
   private tokensLabel: string | null = null
   private durationLabel: string | null = null
@@ -53,6 +74,9 @@ export class SessionRunner extends EventEmitter {
   private lineCarry = ''
   private lastEmittedText: string | null = null
   private cancelling = false
+  private pendingPrompts = new Map<string, PendingUserPrompt & { rawInput: Record<string, unknown> }>()
+  /** Set after Claude emits system/init — required before --resume is safe. */
+  private sessionBound = false
 
   constructor(sessionId: string, opts: RunnerOptions) {
     super()
@@ -60,7 +84,8 @@ export class SessionRunner extends EventEmitter {
     this.cwd = opts.cwd
     this.permissionMode = opts.permissionMode ?? 'acceptEdits'
     this.autoResume = opts.autoResume ?? false
-    this.model = opts.model ?? null
+    this.model = sanitizePreferredModel(opts.model ?? null)
+    this.sessionBound = Boolean(opts.existingSession)
   }
 
   getState(): SessionRuntimeState {
@@ -70,33 +95,153 @@ export class SessionRunner extends EventEmitter {
       autoResume: this.autoResume,
       model: this.model,
       permissionMode: this.permissionMode,
+      fastMode: this.fastMode,
       tokensLabel: this.tokensLabel,
       durationLabel: this.durationLabel,
       thinkingLabel: this.thinkingLabel,
       rateLimit: this.rateLimit,
       resumeAt: this.resumeAt?.toISOString() ?? null,
-      lastError: this.lastError
+      lastError: this.lastError,
+      pendingPrompt: this.getPrimaryPendingPrompt()
     }
+  }
+
+  private getPrimaryPendingPrompt(): PendingUserPrompt | null {
+    const first = this.pendingPrompts.values().next().value
+    if (!first) return null
+    const { rawInput: _raw, ...prompt } = first
+    return prompt
   }
 
   setAutoResume(enabled: boolean): void {
     this.autoResume = enabled
     if (!enabled) {
       this.clearResumeTimer()
-      if (this.status === 'paused_limit') {
+      // Keep paused_limit so the UI still shows the session is blocked until reset;
+      // only the auto-resume timer is cancelled.
+    } else if (this.status === 'paused_limit') {
+      const now = Date.now()
+      if (!this.resumeAt || this.resumeAt.getTime() <= now) {
+        const base =
+          this.rateLimit?.resetsAt && this.rateLimit.resetsAt > now
+            ? this.rateLimit.resetsAt
+            : now + RESUME_RETRY_DELAY_MS
+        this.resumeAt = new Date(computeResumeAtMs(base, now, makeResumeBufferMs()))
+      }
+      this.scheduleResume()
+      this.thinkingLabel = 'paused — usage limit'
+    }
+    this.emitRuntime()
+  }
+
+  /**
+   * Arm pause + optional auto-resume from a transcript that already ended on a
+   * session-limit message (app reopen / toggle auto-resume after the fact).
+   */
+  armSessionLimitPause(resetsAtMs: number | null): void {
+    const now = Date.now()
+    // Prefer OAuth usage reset (same source as the sidebar) over a bare fallback.
+    const oauthMs = parseUsageResetsAtMs(getCachedClaudeUsage(), now)
+    const effective =
+      pickFutureResetMs(oauthMs, resetsAtMs, now) ?? resetsAtMs
+
+    // Already paused — still allow a better reset time to replace a 5h fallback.
+    if (this.status === 'paused_limit' && this.resumeAt) {
+      if (effective != null && effective > now) {
+        this.applyResumeAt(effective, {
+          source: 'transcript_refine',
+          resumeSource: oauthMs === effective ? 'oauth' : 'transcript'
+        })
+      }
+      if (this.autoResume) this.scheduleResume()
+      this.emitRuntime()
+      void this.refineResumeFromUsage()
+      return
+    }
+
+    // Limit already elapsed.
+    if (isResetInPast(effective, now)) {
+      if (this.autoResume) {
+        this.status = 'paused_limit'
+        this.thinkingLabel = 'paused — usage limit'
+        this.resumeAt = new Date(now + ALREADY_RESET_RESUME_DELAY_MS)
+        this.rateLimit = {
+          status: 'rejected',
+          resetsAt: effective,
+          rateLimitType: 'five_hour',
+          raw: { source: 'transcript', alreadyReset: true, resumeSource: 'transcript' }
+        }
+        this.emit('message', {
+          id: `limit-arm-${Date.now()}`,
+          role: 'system',
+          text: 'Session was stopped by a usage limit that has now reset. Auto-resume will continue shortly…',
+          timestamp: new Date().toISOString(),
+          meta: 'limit'
+        } satisfies ChatMessage)
+        this.scheduleResume()
+        this.emitRuntime()
+        return
+      }
+
+      // Auto-resume off — surface "ready now", never invent a fresh 5h wait.
+      this.status = 'paused_limit'
+      this.thinkingLabel = 'paused — usage limit'
+      this.resumeAt = new Date(now)
+      this.rateLimit = {
+        status: 'rejected',
+        resetsAt: effective,
+        rateLimitType: 'five_hour',
+        raw: { source: 'transcript', alreadyReset: true, resumeSource: 'transcript' }
+      }
+      this.emitRuntime()
+      return
+    }
+
+    this.enterLimitPause(
+      {
+        status: 'rejected',
+        resetsAt: effective && effective > now ? effective : null,
+        rateLimitType: 'five_hour',
+        raw: { source: 'transcript' }
+      },
+      { silent: false }
+    )
+  }
+
+  async setModel(model: string | null): Promise<void> {
+    const next = sanitizePreferredModel(model)
+    if (next === this.model) {
+      this.emitRuntime()
+      return
+    }
+    this.model = next
+    // Model is only applied at spawn — drop the live process so the next turn uses it
+    if (this.isAlive()) {
+      await this.stopProcess()
+      if (this.status === 'running' || this.status === 'waiting' || this.status === 'resuming') {
         this.status = 'idle'
+        this.thinkingLabel = null
+        this.pendingPrompts.clear()
       }
     }
     this.emitRuntime()
   }
 
-  setModel(model: string | null): void {
-    this.model = model && model.trim() ? model.trim() : null
+  setPermissionMode(mode: string): void {
+    this.permissionMode = mode || 'acceptEdits'
     this.emitRuntime()
   }
 
-  setPermissionMode(mode: string): void {
-    this.permissionMode = mode || 'acceptEdits'
+  async setFastMode(enabled: boolean): Promise<void> {
+    this.fastMode = enabled
+    if (this.isAlive()) {
+      await this.stopProcess()
+      if (this.status === 'running' || this.status === 'waiting' || this.status === 'resuming') {
+        this.status = 'idle'
+        this.thinkingLabel = null
+        this.pendingPrompts.clear()
+      }
+    }
     this.emitRuntime()
   }
 
@@ -120,7 +265,10 @@ export class SessionRunner extends EventEmitter {
       'stream-json',
       '--verbose',
       '--permission-mode',
-      this.permissionMode
+      this.permissionMode,
+      // Route AskUserQuestion + tool approvals through control_request on stdout
+      '--permission-prompt-tool',
+      'stdio'
     ]
 
     if (opts.resume) {
@@ -128,13 +276,22 @@ export class SessionRunner extends EventEmitter {
     }
 
     if (this.model) {
+      // Always pin the user-selected model on every spawn/resume turn
       args.push('--model', this.model)
+    } else {
+      // Explicit default: clear overrides so the account default is used
+      args.push('--model', 'default')
+    }
+
+    if (this.fastMode) {
+      args.push('--settings', JSON.stringify({ fastMode: true }))
     }
 
     this.status = opts.isLimitResume ? 'resuming' : 'running'
     this.startedAt = Date.now()
     this.lastError = null
     this.pendingResumePrompt = Boolean(opts.isLimitResume)
+    this.pendingPrompts.clear()
     this.emitRuntime()
 
     this.process = spawn(claude, args, {
@@ -166,6 +323,7 @@ export class SessionRunner extends EventEmitter {
 
     this.process.on('close', (code) => {
       this.process = null
+      this.pendingPrompts.clear()
       if (this.closed) return
       if (this.cancelling) return
 
@@ -181,6 +339,15 @@ export class SessionRunner extends EventEmitter {
           this.lastError = `Claude exited with code ${code}`
         }
         this.thinkingLabel = null
+        if (this.status === 'error' && this.lastError) {
+          this.emit('message', {
+            id: `exit-${Date.now()}`,
+            role: 'system',
+            text: this.lastError,
+            timestamp: new Date().toISOString(),
+            meta: 'error'
+          } satisfies ChatMessage)
+        }
         this.emitRuntime()
       }
     })
@@ -202,6 +369,9 @@ export class SessionRunner extends EventEmitter {
   sendPrompt(prompt: string): void {
     if (this.status === 'paused_limit') {
       throw new Error('Session is paused until the usage limit resets')
+    }
+    if (this.pendingPrompts.size > 0) {
+      throw new Error('Claude is waiting for your choice — use the options above the composer')
     }
 
     const trimmed = prompt.trim()
@@ -252,8 +422,75 @@ export class SessionRunner extends EventEmitter {
     this.emitRuntime()
   }
 
+  respondToPrompt(decision: PromptDecision): void {
+    const pending = this.pendingPrompts.get(decision.requestId)
+    if (!pending) {
+      throw new Error('No pending prompt with that request id')
+    }
+    if (!this.process?.stdin.writable) {
+      throw new Error('Session process is not running')
+    }
+
+    let responseBody: Record<string, unknown>
+    if (decision.behavior === 'deny') {
+      responseBody = {
+        behavior: 'deny',
+        message: decision.message?.trim() || 'User denied this action'
+      }
+    } else if (pending.kind === 'ask_user_question') {
+      const answers: Record<string, string | string[]> = { ...(decision.answers ?? {}) }
+      responseBody = {
+        behavior: 'allow',
+        updatedInput: {
+          questions: pending.rawInput.questions ?? pending.questions,
+          answers
+        }
+      }
+    } else {
+      responseBody = {
+        behavior: 'allow',
+        updatedInput: decision.updatedInput ?? pending.rawInput
+      }
+    }
+
+    const payload = JSON.stringify({
+      type: 'control_response',
+      response: {
+        subtype: 'success',
+        request_id: decision.requestId,
+        response: responseBody
+      }
+    })
+    this.process.stdin.write(payload + '\n')
+
+    this.pendingPrompts.delete(decision.requestId)
+    this.status = this.pendingPrompts.size > 0 ? 'waiting' : 'running'
+    this.thinkingLabel = this.pendingPrompts.size > 0 ? 'waiting for your choice…' : 'working…'
+
+    const summary =
+      decision.behavior === 'deny'
+        ? `Denied ${pending.toolName}`
+        : pending.kind === 'ask_user_question'
+          ? formatAskAnswers(decision.answers)
+          : `Allowed ${pending.toolName}`
+
+    this.emit('message', {
+      id: `prompt-${Date.now()}`,
+      role: 'user',
+      text: summary,
+      timestamp: new Date().toISOString(),
+      meta: 'prompt-response'
+    } satisfies ChatMessage)
+    this.emitRuntime()
+  }
+
   isAlive(): boolean {
     return Boolean(this.process && !this.process.killed && this.process.exitCode === null)
+  }
+
+  /** Whether --resume is safe (Claude has bound a real session id). */
+  canResumeSession(): boolean {
+    return this.sessionBound
   }
 
   /** Stop the current turn without closing the session tab. */
@@ -267,6 +504,23 @@ export class SessionRunner extends EventEmitter {
 
     this.cancelling = true
     this.clearResumeTimer()
+    // Prefer a clean interrupt so Anthropic can stop sooner; then kill the process.
+    try {
+      this.writeControlInterrupt()
+    } catch {
+      // ignore
+    }
+    // Best-effort deny so Claude doesn't hang if stop is slow
+    for (const [requestId] of this.pendingPrompts) {
+      try {
+        this.writeControlDeny(requestId, 'Cancelled by user')
+      } catch {
+        // ignore
+      }
+    }
+    this.pendingPrompts.clear()
+    // Brief pause so interrupt can flush before hard kill
+    await new Promise((r) => setTimeout(r, 150))
     await this.stopProcess()
     this.cancelling = false
     this.status = 'idle'
@@ -275,11 +529,35 @@ export class SessionRunner extends EventEmitter {
     this.emit('message', {
       id: `cancel-${Date.now()}`,
       role: 'system',
-      text: 'Stopped.',
+      text: 'Stopped. Note: usage already sent to the API is still counted toward your limit.',
       timestamp: new Date().toISOString(),
       meta: 'cancelled'
     } satisfies ChatMessage)
     this.emitRuntime()
+  }
+
+  private writeControlInterrupt(): void {
+    if (!this.process?.stdin.writable) return
+    const requestId = `interrupt-${Date.now()}`
+    const payload = JSON.stringify({
+      type: 'control_request',
+      request_id: requestId,
+      request: { subtype: 'interrupt' }
+    })
+    this.process.stdin.write(payload + '\n')
+  }
+
+  private writeControlDeny(requestId: string, message: string): void {
+    if (!this.process?.stdin.writable) return
+    const payload = JSON.stringify({
+      type: 'control_response',
+      response: {
+        subtype: 'success',
+        request_id: requestId,
+        response: { behavior: 'deny', message, interrupt: true }
+      }
+    })
+    this.process.stdin.write(payload + '\n')
   }
 
   async stop(): Promise<void> {
@@ -381,18 +659,40 @@ export class SessionRunner extends EventEmitter {
     if (!obj) return
     const type = obj.type as string | undefined
 
+    if (type === 'control_request') {
+      this.handleControlRequest(obj)
+      return
+    }
+
+    if (type === 'control_cancel_request') {
+      const requestId =
+        (typeof obj.request_id === 'string' && obj.request_id) ||
+        (typeof (obj.request as { request_id?: string } | undefined)?.request_id === 'string'
+          ? (obj.request as { request_id: string }).request_id
+          : null)
+      if (requestId) {
+        this.pendingPrompts.delete(requestId)
+        this.status = this.pendingPrompts.size > 0 ? 'waiting' : 'running'
+        this.thinkingLabel = this.pendingPrompts.size > 0 ? 'waiting for your choice…' : 'working…'
+        this.emitRuntime()
+      }
+      return
+    }
+
     if (type === 'rate_limit_event') {
       this.handleRateLimit(obj)
       return
     }
 
     if (type === 'system' && obj.subtype === 'init') {
+      this.sessionBound = true
       if (typeof obj.session_id === 'string' && obj.session_id !== this.sessionId) {
         const previous = this.sessionId
         this.sessionId = obj.session_id
         this.emit('session-id', obj.session_id, previous)
       }
-      if (typeof obj.model === 'string') this.model = obj.model
+      // Never overwrite the user-selected model with CLI placeholders like "<synthetic>"
+      // The preferred model is only set via setModel / constructor and is what we pass to --model.
       this.emitRuntime()
       return
     }
@@ -407,14 +707,17 @@ export class SessionRunner extends EventEmitter {
         : undefined
 
       if (toolUse?.name) {
-        this.emit('tool', {
-          id: String(obj.uuid ?? `tool-${Date.now()}`),
-          role: 'tool',
-          text: text || `Used ${toolUse.name}`,
-          timestamp: new Date().toISOString(),
-          toolName: toolUse.name,
-          meta: `Used ${toolUse.name}`
-        } satisfies ChatMessage)
+        // AskUserQuestion is surfaced as an interactive card via control_request
+        if (toolUse.name !== 'AskUserQuestion') {
+          this.emit('tool', {
+            id: String(obj.uuid ?? `tool-${Date.now()}`),
+            role: 'tool',
+            text: text || `Used ${toolUse.name}`,
+            timestamp: new Date().toISOString(),
+            toolName: toolUse.name,
+            meta: `Used ${toolUse.name}`
+          } satisfies ChatMessage)
+        }
       } else if (type === 'assistant' && text) {
         this.lastEmittedText = text
         this.emit('message', {
@@ -469,6 +772,102 @@ export class SessionRunner extends EventEmitter {
     }
   }
 
+  private handleControlRequest(obj: Record<string, unknown>): void {
+    const requestId =
+      (typeof obj.request_id === 'string' && obj.request_id) ||
+      (typeof obj.requestId === 'string' && obj.requestId) ||
+      null
+    const request = (obj.request ?? {}) as Record<string, unknown>
+    const subtype = typeof request.subtype === 'string' ? request.subtype : ''
+
+    if (!requestId) {
+      this.emit('log', `control_request missing request_id: ${JSON.stringify(obj).slice(0, 300)}`)
+      return
+    }
+
+    // Keep stream alive for hooks if CLI registers any via initialize — no-op continue
+    if (subtype === 'hook_callback') {
+      this.writeControlSuccess(requestId, { continue_: true, continue: true })
+      return
+    }
+
+    if (subtype !== 'can_use_tool' && subtype !== 'permission') {
+      this.emit('log', `Ignoring control_request subtype=${subtype}`)
+      // Don't leave CLI hanging on unknown interactive subtypes
+      if (subtype) {
+        this.writeControlSuccess(requestId, {
+          behavior: 'deny',
+          message: `Unsupported control request: ${subtype}`
+        })
+      }
+      return
+    }
+
+    const toolName =
+      (typeof request.tool_name === 'string' && request.tool_name) ||
+      (typeof request.toolName === 'string' && request.toolName) ||
+      'Tool'
+    const rawInput = (
+      (request.input as Record<string, unknown> | undefined) ??
+      (request.tool_input as Record<string, unknown> | undefined) ??
+      {}
+    ) as Record<string, unknown>
+    const toolUseId =
+      (typeof request.tool_use_id === 'string' && request.tool_use_id) ||
+      (typeof request.toolUseId === 'string' && request.toolUseId) ||
+      undefined
+    const title = typeof request.title === 'string' ? request.title : undefined
+    const description = typeof request.description === 'string' ? request.description : undefined
+    const displayName = typeof request.display_name === 'string' ? request.display_name : undefined
+
+    let pending: PendingUserPrompt & { rawInput: Record<string, unknown> }
+
+    if (toolName === 'AskUserQuestion') {
+      pending = {
+        kind: 'ask_user_question',
+        requestId,
+        toolUseId,
+        toolName,
+        questions: normalizeAskQuestions(rawInput.questions),
+        title,
+        description,
+        rawInput
+      }
+    } else {
+      pending = {
+        kind: 'permission',
+        requestId,
+        toolUseId,
+        toolName,
+        input: rawInput,
+        title,
+        description,
+        displayName,
+        rawInput
+      }
+    }
+
+    this.pendingPrompts.set(requestId, pending)
+    this.status = 'waiting'
+    this.thinkingLabel =
+      pending.kind === 'ask_user_question' ? 'waiting for your answer…' : 'waiting for permission…'
+    this.emit('log', `prompt: ${pending.kind} ${toolName} (${requestId})`)
+    this.emitRuntime()
+  }
+
+  private writeControlSuccess(requestId: string, response: Record<string, unknown>): void {
+    if (!this.process?.stdin.writable) return
+    const payload = JSON.stringify({
+      type: 'control_response',
+      response: {
+        subtype: 'success',
+        request_id: requestId,
+        response
+      }
+    })
+    this.process.stdin.write(payload + '\n')
+  }
+
   private handleRateLimit(obj: Record<string, unknown>): void {
     const info = (obj.rate_limit_info ?? obj.rateLimitInfo ?? {}) as Record<string, unknown>
     const normalized = normalizeRateLimit(info)
@@ -493,61 +892,151 @@ export class SessionRunner extends EventEmitter {
 
   private detectLimitFromText(text: string): void {
     if (!text) return
+    // Explicit session-limit copy from Claude — always pause (parse "resets 8:10pm")
+    if (isSessionLimitMessage(text)) {
+      const fromText = parseResetFromLimitText(text)
+      this.enterLimitPause({
+        status: 'rejected',
+        resetsAt: fromText,
+        rateLimitType: 'five_hour',
+        raw: { source: 'session_limit_text', text: text.slice(0, 500) }
+      })
+      // Prefer OAuth five_hour.resets_at when available (more precise than clock text)
+      void this.refineResumeFromUsage()
+      return
+    }
     for (const re of LIMIT_PATTERNS) {
       if (re.test(text)) {
-        // Try parse reset time from text
-        const resetMatch =
-          text.match(/resets?\s+(?:at\s+)?(\d{1,2}:\d{2}\s*(?:am|pm)?)/i) ||
-          text.match(/resets?\s+(\d{1,2}\s*(?:am|pm))/i) ||
-          text.match(/try again at\s+(\d{1,2}:\d{2}\s*(?:am|pm)?)/i)
+        const resetsAt = parseResetFromLimitText(text)
 
-        let resetsAt: number | null = null
-        if (resetMatch?.[1]) {
-          resetsAt = parseClockToTimestamp(resetMatch[1])
-        }
-
-        // Default: assume ~5h window if unknown — wait until next round hour + buffer is risky;
         // use 5 hours from now as last resort only when hard limit language is present
         const hard =
           /hit your|limit reached|5[\s-]?hour|weekly limit|usage limit/i.test(text) &&
           !/approaching/i.test(text)
 
         if (hard) {
-          if (!resetsAt) {
-            // Prefer waiting for a clearer signal; use 5h fallback
-            resetsAt = Date.now() + 5 * 60 * 60 * 1000
-          }
           this.enterLimitPause({
             status: 'rejected',
             resetsAt,
             rateLimitType: 'five_hour',
             raw: { source: 'text', text: text.slice(0, 500) }
           })
+          void this.refineResumeFromUsage()
         }
         break
       }
     }
   }
 
-  private enterLimitPause(info: RateLimitInfo): void {
-    this.rateLimit = info
+  /**
+   * Sync pause countdown from a usage snapshot (sidebar / OAuth).
+   * Always preferred over the coarse 5h fallback.
+   */
+  syncResumeFromUsage(usage: ClaudeUsageSnapshot | null | undefined): void {
+    if (this.status !== 'paused_limit') return
+    const resetsAtMs = parseUsageResetsAtMs(usage, Date.now())
+    if (resetsAtMs == null) return
+    this.applyResumeAt(resetsAtMs, { source: 'oauth', resumeSource: 'oauth' })
+  }
+
+  /** Replace a coarse fallback timer with OAuth usage reset when possible. */
+  private async refineResumeFromUsage(): Promise<void> {
+    if (this.status !== 'paused_limit') return
+    try {
+      // Instant path: whatever the sidebar already knows.
+      const cached = getCachedClaudeUsage()
+      this.syncResumeFromUsage(cached)
+
+      // Then refresh (may 429 — usageService keeps last good / stale).
+      const usage = await getClaudeUsage(true)
+      this.syncResumeFromUsage(usage)
+    } catch {
+      // keep text-parsed / fallback timer
+    }
+  }
+
+  private currentResumeSource(): ResumeSource | null {
+    const raw = this.rateLimit?.raw
+    const src = raw && typeof raw.resumeSource === 'string' ? raw.resumeSource : null
+    if (src === 'oauth' || src === 'text' || src === 'transcript' || src === 'fallback' || src === 'manual') {
+      return src
+    }
+    // Legacy: missing resetsAt means we invented the timer.
+    if (this.rateLimit && (this.rateLimit.resetsAt == null || !this.rateLimit.resetsAt)) {
+      return 'fallback'
+    }
+    return null
+  }
+
+  private applyResumeAt(resetsAtMs: number, meta?: Record<string, unknown>): void {
+    const now = Date.now()
+    if (resetsAtMs <= now) return
+    const bufferMs = makeResumeBufferMs()
+    const nextMs = computeResumeAtMs(resetsAtMs, now, bufferMs)
+    const prev = this.resumeAt?.getTime() ?? null
+    const prevSource = this.currentResumeSource()
+    if (!shouldReplaceResumeAt(prev, nextMs, now, prevSource)) return
+
+    const resumeSource = (meta?.resumeSource as ResumeSource | undefined) ?? 'oauth'
+    this.resumeAt = new Date(nextMs)
+    this.rateLimit = {
+      status: 'rejected',
+      resetsAt: resetsAtMs,
+      rateLimitType: 'five_hour',
+      raw: { ...(this.rateLimit?.raw ?? {}), ...meta, resumeSource }
+    }
+    if (this.autoResume) this.scheduleResume()
+    this.emitRuntime()
+  }
+
+  private enterLimitPause(info: RateLimitInfo, opts?: { silent?: boolean }): void {
+    const now = Date.now()
+    const cachedOauth = parseUsageResetsAtMs(getCachedClaudeUsage(), now)
+    const resolved = resolveLimitResetMs({
+      explicitResetsAtMs: info.resetsAt,
+      oauthResetsAtMs: cachedOauth,
+      nowMs: now
+    })
+    const knownReset = resolved.resetsAtMs
+
+    // Already paused: refine timer if we learned a real reset time; don't spam messages.
+    if (this.status === 'paused_limit' && this.resumeAt) {
+      if (knownReset) {
+        this.applyResumeAt(knownReset, {
+          source: 'enter_refine',
+          resumeSource: resolved.source
+        })
+      }
+      void this.stopProcess()
+      if (this.autoResume) this.scheduleResume()
+      this.emitRuntime()
+      void this.refineResumeFromUsage()
+      return
+    }
+
+    this.rateLimit = {
+      ...info,
+      resetsAt: knownReset,
+      raw: {
+        ...(info.raw ?? {}),
+        resumeSource: resolved.source
+      }
+    }
     this.status = 'paused_limit'
     this.thinkingLabel = 'paused — usage limit'
+    this.resumeAt = new Date(computeResumeAtMs(knownReset, now, makeResumeBufferMs()))
 
-    const base = info.resetsAt && info.resetsAt > Date.now() ? info.resetsAt : Date.now() + 5 * 60 * 60 * 1000
-    // 90–120s safety buffer
-    const bufferMs = 90_000 + Math.floor(Math.random() * 30_000)
-    this.resumeAt = new Date(base + bufferMs)
-
-    this.emit('message', {
-      id: `limit-${Date.now()}`,
-      role: 'system',
-      text: this.autoResume
-        ? `5-hour usage limit reached. Auto-resume is ON — will continue at ${this.resumeAt.toLocaleString()} (includes ~1–2 min buffer).`
-        : `5-hour usage limit reached. Auto-resume is OFF. Enable the tab icon to continue automatically after reset.`,
-      timestamp: new Date().toISOString(),
-      meta: 'limit'
-    } satisfies ChatMessage)
+    if (!opts?.silent) {
+      this.emit('message', {
+        id: `limit-${Date.now()}`,
+        role: 'system',
+        text: this.autoResume
+          ? `5-hour usage limit reached. Auto-resume is ON — will continue at ${this.resumeAt.toLocaleString()} (includes ~1–2 min buffer).`
+          : `5-hour usage limit reached. Auto-resume is OFF. Enable the hourglass icon to continue automatically after reset.`,
+        timestamp: new Date().toISOString(),
+        meta: 'limit'
+      } satisfies ChatMessage)
+    }
 
     // Stop current process — nothing useful until reset
     void this.stopProcess()
@@ -556,6 +1045,8 @@ export class SessionRunner extends EventEmitter {
       this.scheduleResume()
     }
     this.emitRuntime()
+    // Even if cache was empty, pull OAuth (sidebar source of truth) ASAP.
+    void this.refineResumeFromUsage()
   }
 
   private scheduleResume(): void {
@@ -590,7 +1081,15 @@ export class SessionRunner extends EventEmitter {
       await this.start({ resume: true, isLimitResume: true })
     } catch (e) {
       this.lastError = e instanceof Error ? e.message : String(e)
-      this.status = 'error'
+      if (this.autoResume) {
+        // Keep trying — transient CLI/network failures should not kill auto-resume.
+        this.status = 'paused_limit'
+        this.thinkingLabel = 'paused — resume failed, retrying…'
+        this.resumeAt = new Date(Date.now() + RESUME_RETRY_DELAY_MS)
+        this.scheduleResume()
+      } else {
+        this.status = 'error'
+      }
       this.emitRuntime()
     }
   }
@@ -666,25 +1165,6 @@ function formatDuration(ms: number): string {
     return `${h}h ${m % 60}m`
   }
   return m > 0 ? `${m}m ${rem}s` : `${rem}s`
-}
-
-function parseClockToTimestamp(clock: string): number | null {
-  const cleaned = clock.trim().toLowerCase()
-  const m = cleaned.match(/^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$/)
-  if (!m) return null
-  let hour = Number(m[1])
-  const minute = Number(m[2] ?? '0')
-  const ampm = m[3]
-  if (ampm === 'pm' && hour < 12) hour += 12
-  if (ampm === 'am' && hour === 12) hour = 0
-
-  const now = new Date()
-  const target = new Date(now)
-  target.setHours(hour, minute, 0, 0)
-  if (target.getTime() <= now.getTime()) {
-    target.setDate(target.getDate() + 1)
-  }
-  return target.getTime()
 }
 
 function extractEmbeddedJson(
@@ -774,4 +1254,65 @@ function handleLocalSlashCommand(prompt: string, runner: SessionRunner): string 
   }
 
   return null
+}
+
+function normalizeAskQuestions(raw: unknown): AskQuestion[] {
+  if (!Array.isArray(raw)) return []
+  const out: AskQuestion[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const q = item as Record<string, unknown>
+    const question = typeof q.question === 'string' ? q.question : ''
+    if (!question) continue
+    const options: AskQuestion['options'] = []
+    if (Array.isArray(q.options)) {
+      for (const opt of q.options) {
+        if (!opt || typeof opt !== 'object') continue
+        const o = opt as Record<string, unknown>
+        const label = typeof o.label === 'string' ? o.label : ''
+        if (!label) continue
+        options.push({
+          label,
+          description: typeof o.description === 'string' ? o.description : undefined
+        })
+      }
+    }
+    out.push({
+      question,
+      header: typeof q.header === 'string' ? q.header : undefined,
+      options,
+      multiSelect: Boolean(q.multiSelect)
+    })
+  }
+  return out
+}
+
+function formatAskAnswers(answers?: Record<string, string | string[]>): string {
+  if (!answers || Object.keys(answers).length === 0) return 'Answered'
+  return Object.entries(answers)
+    .map(([q, a]) => {
+      const value = Array.isArray(a) ? a.join(', ') : a
+      const shortQ = q.length > 48 ? `${q.slice(0, 48)}…` : q
+      return `${shortQ} → ${value}`
+    })
+    .join('\n')
+}
+
+/** Keep only real selectable model values — drop CLI placeholders. */
+function sanitizePreferredModel(raw: string | null | undefined): string | null {
+  if (raw == null) return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  const lower = trimmed.toLowerCase()
+  if (
+    lower === 'default' ||
+    lower === '<synthetic>' ||
+    lower === 'synthetic' ||
+    lower.includes('synthetic') ||
+    lower === 'null' ||
+    lower === 'undefined'
+  ) {
+    return null
+  }
+  return trimmed
 }

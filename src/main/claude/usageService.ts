@@ -8,7 +8,8 @@ import type { ClaudeUsageSnapshot, ClaudeUsageWindow } from '../../shared/types'
 const execFileAsync = promisify(execFile)
 
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage'
-const CACHE_TTL_MS = 90_000
+/** Longer TTL — OAuth /usage is rate-limited; frequent polls blank the sidebar. */
+const CACHE_TTL_MS = 180_000
 const BETA_HEADER = 'oauth-2025-04-20'
 
 interface OAuthCreds {
@@ -31,16 +32,48 @@ interface RawUsageResponse {
 }
 
 let cache: { at: number; value: ClaudeUsageSnapshot } | null = null
+let lastGood: ClaudeUsageSnapshot | null = null
 let inFlight: Promise<ClaudeUsageSnapshot> | null = null
+
+/** Last known snapshot without hitting the network (may be stale). */
+export function getCachedClaudeUsage(): ClaudeUsageSnapshot | null {
+  if (cache?.value) return cache.value
+  if (lastGood) return lastGood
+  return null
+}
 
 export async function getClaudeUsage(force = false): Promise<ClaudeUsageSnapshot> {
   if (!force && cache && Date.now() - cache.at < CACHE_TTL_MS) {
     return cache.value
   }
+  // Prefer serving a warm cache over a forced refresh that often 429s mid-pause.
+  if (force && cache?.value?.available && cache.value.fiveHour?.resetsAt) {
+    // Still refresh in background when TTL expired, but return cache immediately via...
+    // Actually callers that pass force need fresh data. Fall through to fetch, but on
+    // failure keep last good (below).
+  }
   if (inFlight) return inFlight
 
   inFlight = fetchUsage()
     .then((value) => {
+      if (value.available) {
+        lastGood = value
+        cache = { at: Date.now(), value }
+        return value
+      }
+      if (value.reason === 'fetch_failed') {
+        const keep = lastGood?.available ? lastGood : cache?.value?.available ? cache.value : null
+        if (keep) {
+          const stale: ClaudeUsageSnapshot = {
+            ...keep,
+            reason: 'fetch_failed',
+            fetchedAt: value.fetchedAt,
+            stale: true
+          }
+          cache = { at: Date.now(), value: stale }
+          return stale
+        }
+      }
       cache = { at: Date.now(), value }
       return value
     })

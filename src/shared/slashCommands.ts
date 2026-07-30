@@ -74,13 +74,4 @@ export function filterSlashCommands(
 }
 
 /** Map transcript model id → manager select value */
-export function normalizeModelId(raw: string | null | undefined): string | null {
-  if (!raw) return null
-  const lower = raw.toLowerCase()
-  if (lower === 'opus' || lower === 'sonnet' || lower === 'haiku' || lower === 'fable') return lower
-  if (lower.includes('opus')) return 'opus'
-  if (lower.includes('sonnet')) return 'sonnet'
-  if (lower.includes('haiku')) return 'haiku'
-  if (lower.includes('fable')) return 'fable'
-  return raw
-}
+export { normalizeModelId } from './models'

@@ -8,9 +8,80 @@
     />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Claude Code Manager</title>
+    <style>
+      html,
+      body,
+      #root {
+        margin: 0;
+        height: 100%;
+        background: #141414;
+        color: #ececec;
+        font-family: "Segoe UI", "Helvetica Neue", sans-serif;
+        overflow: hidden;
+      }
+      .boot-shell {
+        display: grid;
+        grid-template-columns: 280px 1fr;
+        height: 100%;
+      }
+      .boot-sidebar {
+        background: #1a1a1a;
+        border-right: 1px solid #2e2e2e;
+        padding: 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .boot-main {
+        background: #1c1c1c;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .boot-line {
+        height: 12px;
+        border-radius: 6px;
+        background: linear-gradient(90deg, #242424 25%, #2e2e2e 37%, #242424 63%);
+        background-size: 400% 100%;
+        animation: boot-shimmer 1.2s ease-in-out infinite;
+        margin-bottom: 10px;
+      }
+      .boot-row {
+        padding: 10px 0;
+      }
+      @keyframes boot-shimmer {
+        0% {
+          background-position: 100% 0;
+        }
+        100% {
+          background-position: 0 0;
+        }
+      }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div class="boot-shell" aria-busy="true" aria-label="Loading Claude Code Manager">
+        <aside class="boot-sidebar">
+          <div class="boot-line" style="width: 70%"></div>
+          <div class="boot-line" style="width: 55%"></div>
+          <div style="height: 8px"></div>
+          <div class="boot-row"><div class="boot-line" style="width: 80%"></div><div class="boot-line" style="width: 45%"></div></div>
+          <div class="boot-row"><div class="boot-line" style="width: 65%"></div><div class="boot-line" style="width: 40%"></div></div>
+          <div class="boot-row"><div class="boot-line" style="width: 75%"></div><div class="boot-line" style="width: 50%"></div></div>
+          <div class="boot-row"><div class="boot-line" style="width: 58%"></div><div class="boot-line" style="width: 36%"></div></div>
+          <div class="boot-row"><div class="boot-line" style="width: 72%"></div><div class="boot-line" style="width: 42%"></div></div>
+          <div class="boot-row"><div class="boot-line" style="width: 68%"></div><div class="boot-line" style="width: 48%"></div></div>
+        </aside>
+        <main class="boot-main">
+          <div style="width: 280px">
+            <div class="boot-line" style="width: 60%; height: 18px"></div>
+            <div class="boot-line" style="width: 100%"></div>
+            <div class="boot-line" style="width: 85%"></div>
+          </div>
+        </main>
+      </div>
+    </div>
     <script type="module" src="./src/main.tsx"></script>
   </body>
 </html>

@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync, existsSync, openSync, readSync, closeSync } from 'fs'
+import { readdirSync, readFileSync, statSync, existsSync, openSync, readSync, closeSync, unlinkSync } from 'fs'
 import { join } from 'path'
 import { homedir } from 'os'
 import type { ClaudeSessionInfo } from '../../shared/types'
@@ -219,6 +219,19 @@ export async function discoverSessions(): Promise<ClaudeSessionInfo[]> {
   })
 
   return results
+}
+
+/** Delete a Claude Code session transcript (and optional agent sidecar). */
+export function deleteSessionFiles(session: Pick<ClaudeSessionInfo, 'sessionId' | 'transcriptPath'>): void {
+  const transcriptPath = session.transcriptPath?.trim()
+  if (transcriptPath && existsSync(transcriptPath)) {
+    unlinkSync(transcriptPath)
+  }
+
+  const agentPath = join(sessionsRoot(), `${session.sessionId}.json`)
+  if (existsSync(agentPath)) {
+    unlinkSync(agentPath)
+  }
 }
 
 /** Claude encodes paths like C--Projects-infra-config */

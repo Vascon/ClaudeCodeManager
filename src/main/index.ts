@@ -2,7 +2,7 @@ import { app, BrowserWindow, ipcMain, shell } from 'electron'
 import { join } from 'path'
 import { existsSync } from 'fs'
 import { SessionManager } from './claude/sessionManager'
-import type { ClaudeSessionInfo, NewSessionRequest, SendPromptRequest } from '../shared/types'
+import type { ClaudeSessionInfo, NewSessionRequest, PromptDecision, SendPromptRequest } from '../shared/types'
 
 const manager = new SessionManager()
 
@@ -23,7 +23,8 @@ function createWindow(): BrowserWindow {
     height: 840,
     minWidth: 960,
     minHeight: 640,
-    backgroundColor: '#1a1a1a',
+    show: false,
+    backgroundColor: '#141414',
     title: 'Claude Code Manager',
     autoHideMenuBar: true,
     ...(icon ? { icon } : {}),
@@ -33,6 +34,11 @@ function createWindow(): BrowserWindow {
       nodeIntegration: false,
       sandbox: false
     }
+  })
+
+  // Show the shell as soon as the first frame is ready — data loads in the UI after.
+  win.once('ready-to-show', () => {
+    win.show()
   })
 
   manager.attachWindow(win)
@@ -62,7 +68,11 @@ function registerIpc(): void {
   ipcMain.handle('close-session', (_e, sessionId: string) => manager.closeSession(sessionId))
   ipcMain.handle('send-prompt', (_e, req: SendPromptRequest) => manager.sendPrompt(req))
   ipcMain.handle('cancel-turn', (_e, sessionId: string) => manager.cancelTurn(sessionId))
+  ipcMain.handle('respond-to-prompt', (_e, sessionId: string, decision: PromptDecision) =>
+    manager.respondToPrompt(sessionId, decision)
+  )
   ipcMain.handle('new-session', (_e, req: NewSessionRequest) => manager.newSession(req))
+  ipcMain.handle('delete-session', (_e, session: ClaudeSessionInfo) => manager.deleteSession(session))
   ipcMain.handle('set-auto-resume', (_e, sessionId: string, enabled: boolean) =>
     manager.setAutoResume(sessionId, enabled)
   )
@@ -71,6 +81,9 @@ function registerIpc(): void {
   )
   ipcMain.handle('set-permission-mode', (_e, sessionId: string, mode: string) =>
     manager.setPermissionMode(sessionId, mode)
+  )
+  ipcMain.handle('set-fast-mode', (_e, sessionId: string, enabled: boolean) =>
+    manager.setFastMode(sessionId, enabled)
   )
   ipcMain.handle('get-runtime', (_e, sessionId: string) => manager.getRuntime(sessionId))
   ipcMain.handle('find-claude', () => manager.findClaude())

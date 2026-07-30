@@ -4,19 +4,28 @@ import type {
   ClaudeSessionInfo,
   ClaudeUsageSnapshot,
   ClaudeUsageWindow,
+  PendingUserPrompt,
+  PromptDecision,
   SessionEvent,
   SessionRuntimeState
 } from '../../shared/types'
 import { filterSlashCommands, type SlashCommand } from '../../shared/slashCommands'
+import {
+  MORE_MODELS,
+  PRIMARY_MODELS,
+  modelPillLabel,
+  type ModelOption
+} from '../../shared/models'
+import { transcriptHasSessionLimit } from '../../shared/sessionLimit'
+import { BUFFER_MIN_MS, looksLikeFiveHourFallback } from '../../shared/limitResume'
 import { AutoResumeIcon, IconPlus, IconRefresh, IconSend, IconStop, IconFolder, IconSpark } from './icons'
-
-const MODELS = [
-  { value: '', label: 'Default model' },
-  { value: 'opus', label: 'Opus' },
-  { value: 'sonnet', label: 'Sonnet' },
-  { value: 'haiku', label: 'Haiku' },
-  { value: 'fable', label: 'Fable' }
-]
+import {
+  ChatSkeleton,
+  FooterStatusSkeleton,
+  MainEmptySkeleton,
+  SessionListSkeleton,
+  UsagePanelSkeleton
+} from './Skeleton'
 
 const MODES = [
   { value: 'acceptEdits', label: 'acceptEdits' },
@@ -40,19 +49,29 @@ export default function App() {
   const [prompt, setPrompt] = useState('')
   const [claudePath, setClaudePath] = useState<string | null>(null)
   const [usage, setUsage] = useState<ClaudeUsageSnapshot | null>(null)
+  const [sessionsLoading, setSessionsLoading] = useState(true)
+  const [usageLoading, setUsageLoading] = useState(true)
+  const [usageRefreshing, setUsageRefreshing] = useState(false)
+  const [cliLoading, setCliLoading] = useState(true)
+  const [tabLoading, setTabLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [showNew, setShowNew] = useState(false)
   const [newCwd, setNewCwd] = useState('')
-  const [newPrompt, setNewPrompt] = useState('')
   const [newModel, setNewModel] = useState('')
   const [newMode, setNewMode] = useState('acceptEdits')
   const [extraSlash, setExtraSlash] = useState<SlashCommand[]>([])
   const [slashIndex, setSlashIndex] = useState(0)
   const [slashOpen, setSlashOpen] = useState(false)
+  const [composerHeight, setComposerHeight] = useState(72)
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; session: ClaudeSessionInfo } | null>(
+    null
+  )
   const chatRef = useRef<HTMLDivElement>(null)
   const stickToBottom = useRef(true)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const dragRef = useRef<{ startY: number; startH: number } | null>(null)
 
   const active = activeId ? tabs[activeId] : null
 
@@ -78,9 +97,17 @@ export default function App() {
 
   const patchRuntime = useCallback((sessionId: string, runtime: SessionRuntimeState) => {
     setTabs((prev) => {
-      const tab = prev[sessionId]
-      if (!tab) return prev
-      return { ...prev, [sessionId]: { ...tab, runtime } }
+      if (prev[sessionId]) {
+        return { ...prev, [sessionId]: { ...prev[sessionId]!, runtime } }
+      }
+      // Runtime may arrive under the real id before the tab key is remapped
+      const match = Object.entries(prev).find(
+        ([, tab]) =>
+          tab.session.sessionId === sessionId || tab.runtime?.sessionId === sessionId
+      )
+      if (!match) return prev
+      const [key, tab] = match
+      return { ...prev, [key]: { ...tab, runtime } }
     })
   }, [])
 
@@ -90,27 +117,40 @@ export default function App() {
       setSessions(list)
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setSessionsLoading(false)
     }
   }, [])
 
   const refreshUsage = useCallback(async (force = false) => {
+    if (force) setUsageRefreshing(true)
     try {
       const snap = await window.api.getUsage(force)
       setUsage(snap)
     } catch {
-      setUsage(null)
+      // Keep last successful snapshot — blanking the sidebar on transient errors
+      // made limits look like they "disappeared".
+    } finally {
+      setUsageLoading(false)
+      setUsageRefreshing(false)
     }
   }, [])
 
   useEffect(() => {
-    void window.api.findClaude().then(setClaudePath)
+    // Progressive boot: paint shell first, then fill sessions → CLI → usage.
     void refreshSessions()
-    void refreshUsage()
+    void window.api
+      .findClaude()
+      .then(setClaudePath)
+      .catch(() => setClaudePath(null))
+      .finally(() => setCliLoading(false))
+    const usageKickoff = window.setTimeout(() => void refreshUsage(), 40)
     const sessionsTimer = setInterval(() => void refreshSessions(), 8000)
-    const usageTimer = setInterval(() => void refreshUsage(), 60_000)
+    const usageTimer = setInterval(() => void refreshUsage(), 120_000)
     const onFocus = () => void refreshUsage()
     window.addEventListener('focus', onFocus)
     return () => {
+      window.clearTimeout(usageKickoff)
       clearInterval(sessionsTimer)
       clearInterval(usageTimer)
       window.removeEventListener('focus', onFocus)
@@ -123,6 +163,39 @@ export default function App() {
         void refreshSessions()
         return
       }
+      if (event.type === 'session-remapped') {
+        setTabs((prev) => {
+          const fromTab = prev[event.from]
+          if (!fromTab) return prev
+          const { [event.from]: _removed, ...rest } = prev
+          const mergedMessages = [...fromTab.messages]
+          const toTab = prev[event.to]
+          if (toTab) {
+            for (const m of toTab.messages) {
+              if (!mergedMessages.some((x) => x.id === m.id)) mergedMessages.push(m)
+            }
+          }
+          return {
+            ...rest,
+            [event.to]: {
+              ...fromTab,
+              session: { ...fromTab.session, sessionId: event.to },
+              messages: mergedMessages,
+              runtime: event.state
+            }
+          }
+        })
+        setSessions((prev) => {
+          const from = prev.find((s) => s.sessionId === event.from)
+          if (!from) return prev
+          return [
+            { ...from, sessionId: event.to },
+            ...prev.filter((s) => s.sessionId !== event.from && s.sessionId !== event.to)
+          ]
+        })
+        setActiveId((cur) => (cur === event.from ? event.to : cur))
+        return
+      }
       if (event.type === 'runtime') {
         patchRuntime(event.state.sessionId, event.state)
         if (event.state.status === 'paused_limit') {
@@ -132,13 +205,29 @@ export default function App() {
       }
       if (event.type === 'message' || event.type === 'tool') {
         setTabs((prev) => {
-          const tab = prev[event.sessionId]
+          let key = event.sessionId
+          let tab = prev[key]
+          if (!tab && activeId && prev[activeId]) {
+            key = activeId
+            tab = prev[activeId]
+          }
+          if (!tab) {
+            const match = Object.entries(prev).find(
+              ([, t]) =>
+                t.session.sessionId === event.sessionId ||
+                t.runtime?.sessionId === event.sessionId
+            )
+            if (match) {
+              key = match[0]
+              tab = match[1]
+            }
+          }
           if (!tab) return prev
           const exists = tab.messages.some((m) => m.id === event.message.id)
           if (exists) return prev
           return {
             ...prev,
-            [event.sessionId]: {
+            [key]: {
               ...tab,
               messages: [...tab.messages, event.message]
             }
@@ -146,7 +235,7 @@ export default function App() {
         })
       }
     })
-  }, [refreshSessions, patchRuntime, refreshUsage])
+  }, [refreshSessions, patchRuntime, refreshUsage, activeId])
 
   useEffect(() => {
     if (!stickToBottom.current || !chatRef.current) return
@@ -162,10 +251,20 @@ export default function App() {
       return tab
     }
 
-    const [runtime, messages] = await Promise.all([
-      window.api.openSession(session, false),
-      window.api.getTranscript(session.sessionId, session.transcriptPath)
-    ])
+    // Show the tab shell immediately; fill messages/runtime as they arrive.
+    const placeholder: OpenTab = { session, messages: [], runtime: null }
+    setTabs((prev) => ({ ...prev, [session.sessionId]: prev[session.sessionId] ?? placeholder }))
+
+    const runtimePromise = window.api.openSession(session, false)
+    const messagesPromise = window.api.getTranscript(session.sessionId, session.transcriptPath)
+
+    const runtime = await runtimePromise
+    setTabs((prev) => {
+      const cur = prev[session.sessionId] ?? placeholder
+      return { ...prev, [session.sessionId]: { ...cur, runtime } }
+    })
+
+    const messages = await messagesPromise
     const tab: OpenTab = { session, messages, runtime }
     setTabs((prev) => ({ ...prev, [session.sessionId]: tab }))
     return tab
@@ -175,12 +274,15 @@ export default function App() {
     setError(null)
     setActiveId(session.sessionId)
     stickToBottom.current = true
+    const alreadyOpen = Boolean(tabs[session.sessionId])
+    if (!alreadyOpen) setTabLoading(true)
     setBusy(true)
     try {
       await ensureTab(session)
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
+      setTabLoading(false)
       setBusy(false)
     }
   }
@@ -206,6 +308,15 @@ export default function App() {
   const changeModel = async (sessionId: string, model: string) => {
     try {
       const state = await window.api.setModel(sessionId, model || null)
+      patchRuntime(sessionId, state)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
+  }
+
+  const changeFastMode = async (sessionId: string, enabled: boolean) => {
+    try {
+      const state = await window.api.setFastMode(sessionId, enabled)
       patchRuntime(sessionId, state)
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
@@ -246,6 +357,20 @@ export default function App() {
     setError(null)
     setBusy(true)
     stickToBottom.current = true
+    // Name the tab from the first user message
+    if (active.session.title === 'New session' && activeId) {
+      setTabs((prev) => {
+        const tab = prev[activeId]
+        if (!tab || tab.session.title !== 'New session') return prev
+        return {
+          ...prev,
+          [activeId]: {
+            ...tab,
+            session: { ...tab.session, title: text.slice(0, 60) }
+          }
+        }
+      })
+    }
     try {
       await window.api.sendPrompt({
         sessionId: active.session.sessionId,
@@ -276,17 +401,15 @@ export default function App() {
     setBusy(true)
     setError(null)
     try {
+      // Create an idle tab only — Claude spawns on the first composer send.
       const state = await window.api.newSession({
         cwd: newCwd.trim(),
-        prompt: newPrompt.trim() || undefined,
         permissionMode: newMode,
         model: newModel || undefined
       })
-      if (newModel) await window.api.setModel(state.sessionId, newModel)
-      await window.api.setPermissionMode(state.sessionId, newMode)
       const info: ClaudeSessionInfo = {
         sessionId: state.sessionId,
-        title: newPrompt.trim().slice(0, 60) || 'New session',
+        title: 'New session',
         cwd: newCwd.trim(),
         projectKey: '',
         transcriptPath: '',
@@ -302,22 +425,14 @@ export default function App() {
         ...prev,
         [state.sessionId]: {
           session: info,
-          messages: newPrompt.trim()
-            ? [
-                {
-                  id: `seed-${Date.now()}`,
-                  role: 'user',
-                  text: newPrompt.trim(),
-                  timestamp: new Date().toISOString()
-                }
-              ]
-            : [],
+          messages: [],
           runtime
         }
       }))
+      setSessions((prev) => [info, ...prev.filter((s) => s.sessionId !== state.sessionId)])
       setActiveId(state.sessionId)
-      setNewPrompt('')
       void refreshSessions()
+      requestAnimationFrame(() => textareaRef.current?.focus())
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
@@ -338,25 +453,142 @@ export default function App() {
     if (r.status === 'paused_limit' && r.resumeAt) {
       return `paused until ${new Date(r.resumeAt).toLocaleTimeString()}`
     }
+    if (r.status === 'waiting') return r.thinkingLabel || 'waiting for your choice…'
     if (r.thinkingLabel) return r.thinkingLabel
     if (r.status === 'running') return 'working…'
     if (r.status === 'resuming') return 'resuming…'
     return null
   }, [active?.runtime])
 
+  const isWaiting = active?.runtime?.status === 'waiting'
+  const pendingPrompt = active?.runtime?.pendingPrompt ?? null
   const isWorking =
     active?.runtime?.status === 'running' ||
     active?.runtime?.status === 'resuming' ||
-    active?.runtime?.status === 'waiting'
+    isWaiting
 
-  const modelOptions = useMemo(() => {
-    const opts = [...MODELS]
-    const current = active?.runtime?.model
-    if (current && !opts.some((o) => o.value === current)) {
-      opts.push({ value: current, label: current })
+  const showLimitPause = useMemo(() => {
+    if (!active?.runtime) return false
+    if (active.runtime.status === 'paused_limit') return true
+    return transcriptHasSessionLimit(active.messages)
+  }, [active?.runtime, active?.messages])
+
+  const limitResumeAt = useMemo(() => {
+    const runtimeAt = active?.runtime?.resumeAt ?? null
+    const usageAt = showLimitPause ? usage?.fiveHour?.resetsAt ?? null : null
+    if (runtimeAt && usageAt) {
+      const r = Date.parse(runtimeAt)
+      const u = Date.parse(usageAt)
+      if (
+        !Number.isNaN(r) &&
+        !Number.isNaN(u) &&
+        looksLikeFiveHourFallback(r, nowMs) &&
+        u + BUFFER_MIN_MS < r - 60_000
+      ) {
+        // Sidebar knows the real OAuth reset — don't show the coarse 5h fallback.
+        return new Date(u + BUFFER_MIN_MS).toISOString()
+      }
     }
-    return opts
-  }, [active?.runtime?.model])
+    return runtimeAt ?? usageAt
+  }, [active?.runtime?.resumeAt, showLimitPause, usage?.fiveHour?.resetsAt, nowMs])
+
+  // If chat already ends on a session-limit message, ensure the main process
+  // arms the pause timer (reopen / toggle auto-resume / missing runtime).
+  useEffect(() => {
+    if (!activeId || !active?.runtime) return
+    if (active.runtime.status === 'paused_limit' && active.runtime.resumeAt) return
+    if (!transcriptHasSessionLimit(active.messages)) return
+    let cancelled = false
+    // setAutoResume with current flag re-triggers armLimitPauseFromTranscript
+    void window.api.setAutoResume(activeId, Boolean(active.runtime.autoResume)).then((state) => {
+      if (!cancelled) patchRuntime(activeId, state)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [
+    activeId,
+    active?.runtime?.autoResume,
+    active?.runtime?.status,
+    active?.runtime?.resumeAt,
+    active?.messages,
+    patchRuntime
+  ])
+
+  useEffect(() => {
+    const paused = Object.values(tabs).some((t) => t.runtime?.status === 'paused_limit')
+    if (!paused && !showLimitPause) return
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000)
+    return () => window.clearInterval(id)
+  }, [tabs, showLimitPause])
+
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      if (!dragRef.current) return
+      const delta = dragRef.current.startY - e.clientY
+      const next = Math.min(420, Math.max(56, dragRef.current.startH + delta))
+      setComposerHeight(next)
+    }
+    const onUp = () => {
+      dragRef.current = null
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+    return () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!ctxMenu) return
+    const close = () => setCtxMenu(null)
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close()
+    }
+    window.addEventListener('click', close)
+    window.addEventListener('scroll', close, true)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('click', close)
+      window.removeEventListener('scroll', close, true)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [ctxMenu])
+
+  const deleteSession = async (session: ClaudeSessionInfo) => {
+    const ok = window.confirm(
+      `Delete session "${session.title}"?\n\nThis removes the chat transcript from Claude Code and cannot be undone.`
+    )
+    if (!ok) return
+    setError(null)
+    try {
+      await window.api.deleteSession(session)
+      setTabs((prev) => {
+        const { [session.sessionId]: _removed, ...rest } = prev
+        return rest
+      })
+      setSessions((prev) => prev.filter((s) => s.sessionId !== session.sessionId))
+      if (activeId === session.sessionId) setActiveId(null)
+      void refreshSessions()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
+  }
+
+  const respondToPrompt = async (decision: PromptDecision) => {
+    if (!activeId) return
+    setBusy(true)
+    setError(null)
+    try {
+      const state = await window.api.respondToPrompt(activeId, decision)
+      if (state) patchRuntime(activeId, state)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
 
   return (
     <div className="app">
@@ -375,10 +607,13 @@ export default function App() {
 
           <div className="recents-header">
             <span>Recents</span>
-            <span>{sessions.length}</span>
+            <span>{sessionsLoading ? '…' : sessions.length}</span>
           </div>
         </div>
 
+        {sessionsLoading ? (
+          <SessionListSkeleton />
+        ) : (
         <div className="session-list">
           {sessions.map((s) => {
             const tab = tabs[s.sessionId]
@@ -389,6 +624,11 @@ export default function App() {
                 <button
                   className={`session-item ${activeId === s.sessionId ? 'active' : ''}`}
                   onClick={() => void openSession(s)}
+                  onContextMenu={(e) => {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    setCtxMenu({ x: e.clientX, y: e.clientY, session: s })
+                  }}
                   title={s.cwd}
                 >
                   <div className="session-title">
@@ -398,6 +638,14 @@ export default function App() {
                   <div className="session-meta">
                     <span>{folderName(s.cwd)}</span>
                     {s.gitBranch ? <span>· {s.gitBranch}</span> : null}
+                    {paused ? (
+                      <span className="session-paused-tag">
+                        · paused
+                        {tab?.runtime?.resumeAt
+                          ? ` ${formatCountdown(tab.runtime.resumeAt, nowMs)}`
+                          : ''}
+                      </span>
+                    ) : null}
                   </div>
                 </button>
                 <button
@@ -420,22 +668,34 @@ export default function App() {
             )
           })}
         </div>
+        )}
 
         <div className="sidebar-footer">
           <div className="sidebar-footer-brand">
             <div className="avatar">CC</div>
             <div style={{ minWidth: 0 }}>
               <div style={{ color: 'var(--text)' }}>Claude Code Manager</div>
-              <div className="sidebar-footer-status">
-                {claudePath ? 'CLI connected' : 'Claude CLI not found'}
-                {usage?.subscriptionType ? (
-                  <span className="sidebar-footer-plan"> · {formatPlan(usage.subscriptionType)}</span>
-                ) : null}
-              </div>
+              {cliLoading ? (
+                <FooterStatusSkeleton />
+              ) : (
+                <div className="sidebar-footer-status">
+                  {claudePath ? 'CLI connected' : 'Claude CLI not found'}
+                  {usage?.subscriptionType ? (
+                    <span className="sidebar-footer-plan"> · {formatPlan(usage.subscriptionType)}</span>
+                  ) : null}
+                </div>
+              )}
             </div>
           </div>
-          {usage?.available ? (
+          {usageLoading ? (
+            <UsagePanelSkeleton />
+          ) : usage?.available || (usage?.stale && usage.fiveHour) ? (
             <div className="usage-panel" title="Claude Code plan usage">
+              {usage.stale ? (
+                <div className="usage-panel-stale" title="Last known values — refresh failed">
+                  stale
+                </div>
+              ) : null}
               {usage.fiveHour ? (
                 <UsageRow label="5h" window={usage.fiveHour} />
               ) : null}
@@ -448,6 +708,20 @@ export default function App() {
             </div>
           ) : usage && usage.reason === 'not_logged_in' ? (
             <div className="usage-panel usage-panel-empty">Sign in via Claude Code to see limits</div>
+          ) : usage && usage.reason === 'fetch_failed' ? (
+            <div className="usage-panel usage-panel-empty usage-panel-unavailable">
+              <span>Usage temporarily unavailable</span>
+              <button
+                type="button"
+                className="usage-retry-btn"
+                title="Retry fetching usage limits"
+                disabled={usageRefreshing}
+                onClick={() => void refreshUsage(true)}
+              >
+                <IconRefresh />
+                {usageRefreshing ? 'Retrying…' : 'Retry'}
+              </button>
+            </div>
           ) : null}
         </div>
       </aside>
@@ -485,26 +759,31 @@ export default function App() {
               </button>
             </header>
 
-            {active.runtime?.status === 'paused_limit' ? (
-              <div className="banner">
-                Usage limit pause
-                {active.runtime.resumeAt
-                  ? ` — resume at ${new Date(active.runtime.resumeAt).toLocaleString()}`
-                  : ''}
-                {active.runtime.autoResume
-                  ? '. Auto-resume is armed.'
-                  : '. Turn on the hourglass icon to continue automatically.'}
-              </div>
+            {showLimitPause ? (
+              <LimitPauseBanner
+                resumeAt={limitResumeAt}
+                autoResume={!!active.runtime?.autoResume}
+                nowMs={nowMs}
+                onEnableAutoResume={() => void toggleAutoResume(active.session)}
+              />
             ) : null}
 
             {error ? <div className="banner error">{error}</div> : null}
+            {active.runtime?.lastError ? (
+              <div className="banner error">{active.runtime.lastError}</div>
+            ) : null}
 
             <div className="chat" ref={chatRef} onScroll={onChatScroll}>
               <div className="chat-inner">
-                {active.messages.length === 0 ? (
+                {tabLoading && active.messages.length === 0 ? (
+                  <ChatSkeleton />
+                ) : active.messages.length === 0 ? (
                   <div className="empty">
-                    <h2>Session ready</h2>
-                    <p>Send a message to resume this Claude Code session via the local CLI.</p>
+                    <h2>Ready when you are</h2>
+                    <p>
+                      Type your first message below and press Send to start Claude Code in{' '}
+                      <strong>{folderName(active.session.cwd)}</strong>.
+                    </p>
                   </div>
                 ) : (
                   active.messages.map((m) => (
@@ -526,7 +805,19 @@ export default function App() {
             </div>
 
             <div className="status-row">
-              {statusLabel ? (
+              {showLimitPause ? (
+                <>
+                  <span className="status-pause-dot" />
+                  <span style={{ color: 'var(--accent)' }}>
+                    Work paused
+                    {limitResumeAt
+                      ? ` · resumes in ${formatCountdown(limitResumeAt, nowMs)} (${new Date(
+                          limitResumeAt
+                        ).toLocaleString()})`
+                      : ''}
+                  </span>
+                </>
+              ) : statusLabel ? (
                 <>
                   <IconSpark />
                   <span>{active.runtime?.durationLabel}</span>
@@ -545,7 +836,24 @@ export default function App() {
                   {active.session.gitBranch ? <span>{active.session.gitBranch}</span> : null}
                   <span style={{ opacity: 0.5 }}>{active.session.sessionId.slice(0, 8)}</span>
                 </div>
+                {pendingPrompt ? (
+                  <PromptCard
+                    prompt={pendingPrompt}
+                    busy={busy}
+                    onRespond={(d) => void respondToPrompt(d)}
+                  />
+                ) : null}
                 <div className="composer">
+                  <button
+                    type="button"
+                    className="composer-resize"
+                    title="Drag to resize"
+                    aria-label="Resize prompt"
+                    onMouseDown={(e) => {
+                      e.preventDefault()
+                      dragRef.current = { startY: e.clientY, startH: composerHeight }
+                    }}
+                  />
                   {slashOpen && slashMatches.length > 0 ? (
                     <div className="slash-menu" role="listbox">
                       {slashMatches.map((cmd, i) => (
@@ -569,9 +877,16 @@ export default function App() {
                   <textarea
                     ref={textareaRef}
                     value={prompt}
-                    placeholder="Message Claude…  type / for commands"
+                    placeholder={
+                      isWaiting
+                        ? 'Answer using the options above…'
+                        : 'Message Claude…  type / for commands'
+                    }
                     rows={2}
-                    disabled={active.runtime?.status === 'paused_limit'}
+                    style={{ height: composerHeight }}
+                    disabled={
+                      active.runtime?.status === 'paused_limit' || isWaiting || showLimitPause
+                    }
                     onChange={(e) => {
                       const v = e.target.value
                       setPrompt(v)
@@ -622,18 +937,17 @@ export default function App() {
                       {active.runtime?.autoResume ? 'Auto-resume on' : 'Auto-resume off'}
                     </button>
 
-                    <select
-                      className="pill-select"
-                      title="Model (restored from session transcript)"
-                      value={active.runtime?.model ?? ''}
-                      onChange={(e) => void changeModel(active.session.sessionId, e.target.value)}
-                    >
-                      {modelOptions.map((m) => (
-                        <option key={m.value || 'default'} value={m.value}>
-                          {m.label}
-                        </option>
-                      ))}
-                    </select>
+                    <ModelPicker
+                      value={
+                        (active.runtime?.model &&
+                        !active.runtime.model.toLowerCase().includes('synthetic')
+                          ? active.runtime.model
+                          : '') || ''
+                      }
+                      fastMode={!!active.runtime?.fastMode}
+                      onChange={(v) => void changeModel(active.session.sessionId, v)}
+                      onFastModeChange={(v) => void changeFastMode(active.session.sessionId, v)}
+                    />
 
                     <select
                       className="pill-select"
@@ -660,7 +974,12 @@ export default function App() {
                     ) : (
                       <button
                         className="send-btn"
-                        disabled={busy || !prompt.trim() || active.runtime?.status === 'paused_limit'}
+                        disabled={
+                          busy ||
+                          !prompt.trim() ||
+                          active.runtime?.status === 'paused_limit' ||
+                          showLimitPause
+                        }
                         onClick={() => void send()}
                         title="Send"
                       >
@@ -672,6 +991,8 @@ export default function App() {
               </div>
             </div>
           </>
+        ) : sessionsLoading ? (
+          <MainEmptySkeleton />
         ) : (
           <div className="empty">
             <h2>Claude Code Manager</h2>
@@ -679,7 +1000,7 @@ export default function App() {
               Select a session from Recents or start a new one. Everything runs through your local
               Claude Code CLI — no cloud API calls from this app.
             </p>
-            {!claudePath ? (
+            {!cliLoading && !claudePath ? (
               <p style={{ marginTop: 12, color: 'var(--red)' }}>
                 Claude Code executable was not found on PATH.
               </p>
@@ -687,6 +1008,27 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {ctxMenu ? (
+        <div
+          className="context-menu"
+          style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <button
+            type="button"
+            className="context-menu-item danger"
+            onClick={() => {
+              const session = ctxMenu.session
+              setCtxMenu(null)
+              void deleteSession(session)
+            }}
+          >
+            Delete session
+          </button>
+        </div>
+      ) : null}
 
       {showNew ? (
         <div className="modal-backdrop" onClick={() => setShowNew(false)}>
@@ -712,21 +1054,22 @@ export default function App() {
                 <IconFolder />
               </button>
             </div>
-            <label style={{ fontSize: 12, color: 'var(--text-dim)' }}>First prompt (optional)</label>
-            <input
-              value={newPrompt}
-              onChange={(e) => setNewPrompt(e.target.value)}
-              placeholder="What should Claude work on?"
-            />
             <div style={{ display: 'flex', gap: 8 }}>
               <div style={{ flex: 1 }}>
                 <label style={{ fontSize: 12, color: 'var(--text-dim)' }}>Model</label>
                 <select value={newModel} onChange={(e) => setNewModel(e.target.value)} style={{ width: '100%' }}>
-                  {MODELS.map((m) => (
+                  {PRIMARY_MODELS.map((m) => (
                     <option key={m.value || 'default'} value={m.value}>
                       {m.label}
                     </option>
                   ))}
+                  <optgroup label="More models">
+                    {MORE_MODELS.map((m) => (
+                      <option key={m.value} value={m.value}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </optgroup>
                 </select>
               </div>
               <div style={{ flex: 1 }}>
@@ -757,6 +1100,196 @@ function folderName(cwd: string): string {
   if (!cwd) return '—'
   const parts = cwd.replace(/[\\/]+$/, '').split(/[\\/]/)
   return parts[parts.length - 1] || cwd
+}
+
+function formatCountdown(resumeAt: string | null | undefined, nowMs: number): string {
+  if (!resumeAt) return 'soon'
+  const t = Date.parse(resumeAt)
+  if (Number.isNaN(t)) return 'soon'
+  const ms = t - nowMs
+  if (ms <= 0) return 'now'
+  const totalSec = Math.ceil(ms / 1000)
+  const h = Math.floor(totalSec / 3600)
+  const m = Math.floor((totalSec % 3600) / 60)
+  const s = totalSec % 60
+  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m ${String(s).padStart(2, '0')}s`
+  if (m > 0) return `${m}m ${String(s).padStart(2, '0')}s`
+  return `${s}s`
+}
+
+function LimitPauseBanner({
+  resumeAt,
+  autoResume,
+  nowMs,
+  onEnableAutoResume
+}: {
+  resumeAt: string | null
+  autoResume: boolean
+  nowMs: number
+  onEnableAutoResume: () => void
+}) {
+  const when = resumeAt ? new Date(resumeAt) : null
+  const remaining = formatCountdown(resumeAt, nowMs)
+  const ready = remaining === 'now'
+
+  return (
+    <div className={`limit-pause-banner ${ready ? 'ready' : ''}`}>
+      <div className="limit-pause-title">
+        {ready ? 'Limit reset — ready to continue' : 'Work paused — 5-hour usage limit reached'}
+      </div>
+      <div className="limit-pause-body">
+        {when ? (
+          <>
+            <div>
+              Resume at <strong>{when.toLocaleString()}</strong>
+            </div>
+            <div className="limit-pause-countdown">
+              {ready ? 'Starting soon…' : <>Time left: <strong>{remaining}</strong></>}
+            </div>
+          </>
+        ) : (
+          <div>Waiting for the usage limit to reset.</div>
+        )}
+        <div className="limit-pause-hint">
+          {autoResume
+            ? 'Auto-resume is ON — this session will continue automatically when the timer ends.'
+            : 'Auto-resume is OFF — enable the hourglass to continue automatically after the reset.'}
+        </div>
+      </div>
+      {!autoResume ? (
+        <button type="button" className="limit-pause-cta" onClick={onEnableAutoResume}>
+          Enable auto-resume
+        </button>
+      ) : null}
+    </div>
+  )
+}
+
+function ModelPicker({
+  value,
+  fastMode,
+  onChange,
+  onFastModeChange
+}: {
+  value: string
+  fastMode: boolean
+  onChange: (value: string) => void
+  onFastModeChange: (enabled: boolean) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const [moreOpen, setMoreOpen] = useState(false)
+  const rootRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const onDoc = (e: MouseEvent) => {
+      if (!rootRef.current?.contains(e.target as Node)) {
+        setOpen(false)
+        setMoreOpen(false)
+      }
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpen(false)
+        setMoreOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', onDoc)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDoc)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [open])
+
+  const current = value || ''
+  const select = (v: string) => {
+    onChange(v)
+    setOpen(false)
+    setMoreOpen(false)
+  }
+
+  const isSelected = (opt: ModelOption) => (opt.value || '') === current
+
+  return (
+    <div className="model-picker" ref={rootRef}>
+      <button
+        type="button"
+        className={`pill pill-btn model-pill ${open ? 'open' : ''}`}
+        title="Model"
+        onClick={() => {
+          setOpen((o) => !o)
+          setMoreOpen(false)
+        }}
+      >
+        {fastMode ? <span className="fast-bolt" aria-hidden>↯</span> : null}
+        {modelPillLabel(current)}
+        <span className="model-caret" aria-hidden>
+          ▾
+        </span>
+      </button>
+      {open ? (
+        <div className="model-menu" role="menu">
+          <div className="model-menu-section-label">Models</div>
+          {PRIMARY_MODELS.map((opt) => (
+            <button
+              key={opt.value || 'default'}
+              type="button"
+              className={`model-menu-item ${isSelected(opt) ? 'selected' : ''}`}
+              onClick={() => select(opt.value)}
+            >
+              <span className="model-menu-main">
+                <span className="model-menu-label">{opt.label}</span>
+                {opt.badge ? <span className="model-badge">{opt.badge}</span> : null}
+              </span>
+              <span className="model-menu-right">
+                {opt.shortcut ? <span className="model-shortcut">{opt.shortcut}</span> : null}
+                {isSelected(opt) ? <span className="model-check">✓</span> : null}
+              </span>
+            </button>
+          ))}
+          <div className="model-menu-divider" />
+          <button
+            type="button"
+            className={`model-menu-item more-toggle ${moreOpen ? 'open' : ''}`}
+            onClick={() => setMoreOpen((v) => !v)}
+          >
+            <span className="model-menu-label">More models</span>
+            <span className="model-menu-right">
+              <span className="model-chevron">{moreOpen ? '▾' : '›'}</span>
+            </span>
+          </button>
+          {moreOpen ? (
+            <div className="model-more-list">
+              {MORE_MODELS.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  className={`model-menu-item nested ${isSelected(opt) ? 'selected' : ''}`}
+                  onClick={() => select(opt.value)}
+                >
+                  <span className="model-menu-label">{opt.label}</span>
+                  {isSelected(opt) ? <span className="model-check">✓</span> : null}
+                </button>
+              ))}
+            </div>
+          ) : null}
+          <div className="model-menu-divider" />
+          <div className="model-menu-section-label">Fast mode</div>
+          <button
+            type="button"
+            className="model-menu-item fast-row"
+            onClick={() => onFastModeChange(!fastMode)}
+          >
+            <span className="model-menu-label">Enable fast mode</span>
+            <span className={`model-toggle ${fastMode ? 'on' : ''}`} aria-hidden>
+              <i />
+            </span>
+          </button>
+        </div>
+      ) : null}
+    </div>
+  )
 }
 
 function formatPlan(plan: string): string {
@@ -802,4 +1335,247 @@ function UsageRow({ label, window }: { label: string; window: ClaudeUsageWindow 
       {reset ? <span className="usage-reset">{reset}</span> : null}
     </div>
   )
+}
+
+function PromptCard({
+  prompt,
+  busy,
+  onRespond
+}: {
+  prompt: PendingUserPrompt
+  busy: boolean
+  onRespond: (d: PromptDecision) => void
+}) {
+  if (prompt.kind === 'permission') {
+    return (
+      <div className="prompt-card">
+        <div className="prompt-card-head">
+          <span className="prompt-chip">Permission</span>
+          <span className="prompt-tool">{prompt.displayName || prompt.toolName}</span>
+        </div>
+        {prompt.description || prompt.title ? (
+          <div className="prompt-question">{prompt.description || prompt.title}</div>
+        ) : (
+          <div className="prompt-question">Allow Claude to use {prompt.toolName}?</div>
+        )}
+        <pre className="prompt-preview">{formatToolInput(prompt.toolName, prompt.input)}</pre>
+        <div className="prompt-actions">
+          <button
+            type="button"
+            className="prompt-btn deny"
+            disabled={busy}
+            onClick={() =>
+              onRespond({
+                requestId: prompt.requestId,
+                behavior: 'deny',
+                message: 'User denied this action'
+              })
+            }
+          >
+            Deny
+          </button>
+          <button
+            type="button"
+            className="prompt-btn allow"
+            disabled={busy}
+            onClick={() =>
+              onRespond({
+                requestId: prompt.requestId,
+                behavior: 'allow',
+                updatedInput: prompt.input
+              })
+            }
+          >
+            Allow
+          </button>
+        </div>
+      </div>
+    )
+  }
+
+  return <AskPromptCard prompt={prompt} busy={busy} onRespond={onRespond} />
+}
+
+function AskPromptCard({
+  prompt,
+  busy,
+  onRespond
+}: {
+  prompt: Extract<PendingUserPrompt, { kind: 'ask_user_question' }>
+  busy: boolean
+  onRespond: (d: PromptDecision) => void
+}) {
+  const [answers, setAnswers] = useState<Record<string, string | string[]>>({})
+  const [otherDrafts, setOtherDrafts] = useState<Record<string, string>>({})
+  const [otherOpen, setOtherOpen] = useState<Record<string, boolean>>({})
+
+  useEffect(() => {
+    setAnswers({})
+    setOtherDrafts({})
+    setOtherOpen({})
+  }, [prompt.requestId])
+
+  const questions = prompt.questions
+  const singleFast =
+    questions.length === 1 && !questions[0]?.multiSelect && (questions[0]?.options.length ?? 0) > 0
+
+  const submit = (next: Record<string, string | string[]>) => {
+    onRespond({
+      requestId: prompt.requestId,
+      behavior: 'allow',
+      answers: next
+    })
+  }
+
+  const allAnswered =
+    questions.length > 0 &&
+    questions.every((q) => {
+      const a = answers[q.question]
+      if (Array.isArray(a)) return a.length > 0
+      return typeof a === 'string' && a.trim().length > 0
+    })
+
+  return (
+    <div className="prompt-card">
+      <div className="prompt-card-head">
+        <span className="prompt-chip">Claude asks</span>
+        {prompt.title ? <span className="prompt-tool">{prompt.title}</span> : null}
+      </div>
+      {questions.length === 0 ? (
+        <div className="prompt-question">Claude asked a question, but options were empty.</div>
+      ) : (
+        questions.map((q) => (
+          <div key={q.question} className="prompt-block">
+            {q.header ? <div className="prompt-header-label">{q.header}</div> : null}
+            <div className="prompt-question">{q.question}</div>
+            <div className="prompt-options">
+              {q.options.map((opt) => {
+                const selected = q.multiSelect
+                  ? Array.isArray(answers[q.question]) &&
+                    (answers[q.question] as string[]).includes(opt.label)
+                  : answers[q.question] === opt.label
+                return (
+                  <button
+                    key={opt.label}
+                    type="button"
+                    className={`prompt-option ${selected ? 'selected' : ''}`}
+                    disabled={busy}
+                    onClick={() => {
+                      if (q.multiSelect) {
+                        setAnswers((prev) => {
+                          const cur = Array.isArray(prev[q.question])
+                            ? [...(prev[q.question] as string[])]
+                            : []
+                          const idx = cur.indexOf(opt.label)
+                          if (idx >= 0) cur.splice(idx, 1)
+                          else cur.push(opt.label)
+                          return { ...prev, [q.question]: cur }
+                        })
+                        return
+                      }
+                      if (singleFast) {
+                        submit({ [q.question]: opt.label })
+                        return
+                      }
+                      setAnswers((prev) => ({ ...prev, [q.question]: opt.label }))
+                      setOtherOpen((prev) => ({ ...prev, [q.question]: false }))
+                    }}
+                  >
+                    <span className="prompt-option-label">{opt.label}</span>
+                    {opt.description ? (
+                      <span className="prompt-option-desc">{opt.description}</span>
+                    ) : null}
+                  </button>
+                )
+              })}
+              <button
+                type="button"
+                className={`prompt-option other ${otherOpen[q.question] ? 'selected' : ''}`}
+                disabled={busy}
+                onClick={() => setOtherOpen((prev) => ({ ...prev, [q.question]: true }))}
+              >
+                <span className="prompt-option-label">Other…</span>
+                <span className="prompt-option-desc">Type a custom answer</span>
+              </button>
+              {otherOpen[q.question] ? (
+                <div className="prompt-other-row">
+                  <input
+                    value={otherDrafts[q.question] ?? ''}
+                    placeholder="Your answer"
+                    disabled={busy}
+                    onChange={(e) =>
+                      setOtherDrafts((prev) => ({ ...prev, [q.question]: e.target.value }))
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault()
+                        const text = (otherDrafts[q.question] ?? '').trim()
+                        if (!text) return
+                        if (singleFast) submit({ [q.question]: text })
+                        else setAnswers((prev) => ({ ...prev, [q.question]: text }))
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="prompt-btn allow"
+                    disabled={busy || !(otherDrafts[q.question] ?? '').trim()}
+                    onClick={() => {
+                      const text = (otherDrafts[q.question] ?? '').trim()
+                      if (!text) return
+                      if (singleFast) submit({ [q.question]: text })
+                      else setAnswers((prev) => ({ ...prev, [q.question]: text }))
+                    }}
+                  >
+                    Use
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          </div>
+        ))
+      )}
+      {!singleFast && questions.length > 0 ? (
+        <div className="prompt-actions">
+          <button
+            type="button"
+            className="prompt-btn deny"
+            disabled={busy}
+            onClick={() =>
+              onRespond({
+                requestId: prompt.requestId,
+                behavior: 'deny',
+                message: 'User skipped the question'
+              })
+            }
+          >
+            Skip
+          </button>
+          <button
+            type="button"
+            className="prompt-btn allow"
+            disabled={busy || !allAnswered}
+            onClick={() => submit(answers)}
+          >
+            Confirm
+          </button>
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+function formatToolInput(toolName: string, input: Record<string, unknown>): string {
+  if (toolName === 'Bash' && typeof input.command === 'string') {
+    const desc = typeof input.description === 'string' ? `# ${input.description}\n` : ''
+    return `${desc}$ ${input.command}`
+  }
+  if (typeof input.file_path === 'string') {
+    return String(input.file_path)
+  }
+  try {
+    return JSON.stringify(input, null, 2)
+  } catch {
+    return String(input)
+  }
 }
