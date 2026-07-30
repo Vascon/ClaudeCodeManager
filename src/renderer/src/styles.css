@@ -278,6 +278,44 @@ button {
   gap: 8px;
 }
 
+.usage-panel-auth {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.usage-panel-auth .usage-retry-btn {
+  align-self: flex-start;
+}
+
+.auth-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  white-space: pre-wrap;
+}
+
+.auth-login-btn {
+  flex-shrink: 0;
+  padding: 7px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #1a1210;
+  background: #f0b4a8;
+}
+
+.auth-login-btn:hover:not(:disabled) {
+  filter: brightness(1.05);
+}
+
+.auth-login-btn:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
 .usage-retry-btn {
   display: inline-flex;
   align-items: center;

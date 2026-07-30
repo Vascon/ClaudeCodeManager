@@ -87,6 +87,8 @@ function registerIpc(): void {
   )
   ipcMain.handle('get-runtime', (_e, sessionId: string) => manager.getRuntime(sessionId))
   ipcMain.handle('find-claude', () => manager.findClaude())
+  ipcMain.handle('get-auth-status', () => manager.getAuthStatus())
+  ipcMain.handle('start-claude-login', () => manager.startClaudeLogin())
   ipcMain.handle('get-usage', (_e, force?: boolean) => manager.getUsage(Boolean(force)))
   ipcMain.handle('pick-folder', () => manager.pickFolder())
   ipcMain.handle('list-slash-commands', (_e, cwd?: string) => manager.listSlashCommands(cwd))

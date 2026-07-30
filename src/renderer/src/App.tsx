@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   ChatMessage,
+  ClaudeAuthStatus,
   ClaudeSessionInfo,
   ClaudeUsageSnapshot,
   ClaudeUsageWindow,
@@ -48,6 +49,8 @@ export default function App() {
   const [activeId, setActiveId] = useState<string | null>(null)
   const [prompt, setPrompt] = useState('')
   const [claudePath, setClaudePath] = useState<string | null>(null)
+  const [authStatus, setAuthStatus] = useState<ClaudeAuthStatus | null>(null)
+  const [authBusy, setAuthBusy] = useState(false)
   const [usage, setUsage] = useState<ClaudeUsageSnapshot | null>(null)
   const [sessionsLoading, setSessionsLoading] = useState(true)
   const [usageLoading, setUsageLoading] = useState(true)
@@ -136,6 +139,45 @@ export default function App() {
     }
   }, [])
 
+  const refreshAuth = useCallback(async () => {
+    try {
+      const status = await window.api.getAuthStatus()
+      setAuthStatus(status)
+    } catch {
+      setAuthStatus({
+        loggedIn: false,
+        authMethod: null,
+        apiProvider: null,
+        credentialsEmpty: false,
+        message: 'Could not read Claude Code auth status'
+      })
+    }
+  }, [])
+
+  const loginClaude = useCallback(async () => {
+    setAuthBusy(true)
+    try {
+      const result = await window.api.startClaudeLogin()
+      if (!result.ok) setError(result.message)
+      else setError(null)
+      // Give the user time to finish browser login, then re-check a few times.
+      for (const delay of [4000, 10000, 20000]) {
+        await new Promise((r) => setTimeout(r, delay))
+        await refreshAuth()
+        await refreshUsage(true)
+        const status = await window.api.getAuthStatus()
+        if (status.loggedIn) {
+          setError(null)
+          break
+        }
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setAuthBusy(false)
+    }
+  }, [refreshAuth, refreshUsage])
+
   useEffect(() => {
     // Progressive boot: paint shell first, then fill sessions → CLI → usage.
     void refreshSessions()
@@ -144,18 +186,24 @@ export default function App() {
       .then(setClaudePath)
       .catch(() => setClaudePath(null))
       .finally(() => setCliLoading(false))
+    void refreshAuth()
     const usageKickoff = window.setTimeout(() => void refreshUsage(), 40)
     const sessionsTimer = setInterval(() => void refreshSessions(), 8000)
     const usageTimer = setInterval(() => void refreshUsage(), 120_000)
-    const onFocus = () => void refreshUsage()
+    const authTimer = setInterval(() => void refreshAuth(), 60_000)
+    const onFocus = () => {
+      void refreshUsage()
+      void refreshAuth()
+    }
     window.addEventListener('focus', onFocus)
     return () => {
       window.clearTimeout(usageKickoff)
       clearInterval(sessionsTimer)
       clearInterval(usageTimer)
+      clearInterval(authTimer)
       window.removeEventListener('focus', onFocus)
     }
-  }, [refreshSessions, refreshUsage])
+  }, [refreshSessions, refreshUsage, refreshAuth])
 
   useEffect(() => {
     return window.api.onSessionEvent((event: SessionEvent) => {
@@ -679,15 +727,36 @@ export default function App() {
                 <FooterStatusSkeleton />
               ) : (
                 <div className="sidebar-footer-status">
-                  {claudePath ? 'CLI connected' : 'Claude CLI not found'}
-                  {usage?.subscriptionType ? (
+                  {!claudePath
+                    ? 'Claude CLI not found'
+                    : authStatus && !authStatus.loggedIn
+                      ? 'CLI found · not logged in'
+                      : 'CLI connected'}
+                  {authStatus?.loggedIn && usage?.subscriptionType ? (
                     <span className="sidebar-footer-plan"> · {formatPlan(usage.subscriptionType)}</span>
                   ) : null}
                 </div>
               )}
             </div>
           </div>
-          {usageLoading ? (
+          {authStatus && !authStatus.loggedIn && claudePath ? (
+            <div className="usage-panel usage-panel-empty usage-panel-auth">
+              <span>
+                {authStatus.credentialsEmpty
+                  ? 'CLI OAuth tokens missing (desktop Claude login does not count)'
+                  : 'Sign in to Claude Code CLI to run sessions'}
+              </span>
+              <button
+                type="button"
+                className="usage-retry-btn"
+                title="Open Claude Code CLI login"
+                disabled={authBusy}
+                onClick={() => void loginClaude()}
+              >
+                {authBusy ? 'Waiting for login…' : 'Login'}
+              </button>
+            </div>
+          ) : usageLoading ? (
             <UsagePanelSkeleton />
           ) : usage?.available || (usage?.stale && usage.fiveHour) ? (
             <div className="usage-panel" title="Claude Code plan usage">
@@ -707,7 +776,17 @@ export default function App() {
               ) : null}
             </div>
           ) : usage && usage.reason === 'not_logged_in' ? (
-            <div className="usage-panel usage-panel-empty">Sign in via Claude Code to see limits</div>
+            <div className="usage-panel usage-panel-empty usage-panel-auth">
+              <span>Sign in via Claude Code CLI to see limits</span>
+              <button
+                type="button"
+                className="usage-retry-btn"
+                disabled={authBusy}
+                onClick={() => void loginClaude()}
+              >
+                {authBusy ? 'Waiting…' : 'Login'}
+              </button>
+            </div>
           ) : usage && usage.reason === 'fetch_failed' ? (
             <div className="usage-panel usage-panel-empty usage-panel-unavailable">
               <span>Usage temporarily unavailable</span>
@@ -727,6 +806,23 @@ export default function App() {
       </aside>
 
       <main className="main">
+        {claudePath && authStatus && !authStatus.loggedIn ? (
+          <div className="banner error auth-banner">
+            <div>
+              <strong>Claude Code CLI is not logged in.</strong>{' '}
+              {authStatus.message ||
+                'The desktop Claude app uses a separate login and will not fix this.'}
+            </div>
+            <button
+              type="button"
+              className="auth-login-btn"
+              disabled={authBusy}
+              onClick={() => void loginClaude()}
+            >
+              {authBusy ? 'Waiting for login…' : 'Login with Claude Code CLI'}
+            </button>
+          </div>
+        ) : null}
         {active ? (
           <>
             <header className="main-header">

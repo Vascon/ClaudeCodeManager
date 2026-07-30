@@ -57,6 +57,15 @@ export interface ClaudeUsageSnapshot {
   stale?: boolean
 }
 
+/** Claude Code CLI auth (separate from the desktop Claude.app login). */
+export interface ClaudeAuthStatus {
+  loggedIn: boolean
+  authMethod: string | null
+  apiProvider: string | null
+  credentialsEmpty: boolean
+  message: string | null
+}
+
 export interface SessionRuntimeState {
   sessionId: string
   status: SessionStatus
@@ -147,6 +156,8 @@ export interface Api {
   setFastMode: (sessionId: string, enabled: boolean) => Promise<SessionRuntimeState>
   getRuntime: (sessionId: string) => Promise<SessionRuntimeState | null>
   findClaude: () => Promise<string | null>
+  getAuthStatus: () => Promise<ClaudeAuthStatus>
+  startClaudeLogin: () => Promise<{ ok: boolean; message: string }>
   getUsage: (force?: boolean) => Promise<ClaudeUsageSnapshot>
   pickFolder: () => Promise<string | null>
   listSlashCommands: (cwd?: string) => Promise<SlashCommand[]>

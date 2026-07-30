@@ -14,8 +14,8 @@ Works **only through the installed Claude Code CLI** for chat. Plan usage is rea
 
 | Platform | Download | Status |
 |----------|----------|--------|
-| **Windows x64** (portable) | [ClaudeCodeManager-1.2.0-windows-x64-portable.exe](https://github.com/Vascon/ClaudeCodeManager/releases/download/v1.2.0/ClaudeCodeManager-1.2.0-windows-x64-portable.exe) | Tested |
-| **Linux x64** (`.tar.gz`) | [ClaudeCodeManager-1.2.0-linux-x64.tar.gz](https://github.com/Vascon/ClaudeCodeManager/releases/download/v1.2.0/ClaudeCodeManager-1.2.0-linux-x64.tar.gz) | Needs community testing |
+| **Windows x64** (portable) | [ClaudeCodeManager-1.2.1-windows-x64-portable.exe](https://github.com/Vascon/ClaudeCodeManager/releases/download/v1.2.1/ClaudeCodeManager-1.2.1-windows-x64-portable.exe) | Tested |
+| **Linux x64** (`.tar.gz`) | [ClaudeCodeManager-1.2.1-linux-x64.tar.gz](https://github.com/Vascon/ClaudeCodeManager/releases/download/v1.2.1/ClaudeCodeManager-1.2.1-linux-x64.tar.gz) | Needs community testing |
 
 More formats (AppImage, `.deb`, macOS) can be built from source / CI — see [Releases](https://github.com/Vascon/ClaudeCodeManager/releases) and the build scripts below.
 

@@ -25,6 +25,7 @@ import {
 } from '../../shared/limitResume'
 import { findClaudeExecutable } from './finder'
 import { getCachedClaudeUsage, getClaudeUsage } from './usageService'
+import { formatAuthFailureMessage, isAuthFailureMessage } from './authMessages'
 
 const RESUME_PROMPT =
   'Continue exactly where you left off. The previous turn was interrupted because a usage limit was reached and has now reset. Do not restart the task from scratch — pick up mid-work using the existing conversation context and finish what was in progress.'
@@ -766,7 +767,21 @@ export class SessionRunner extends EventEmitter {
 
       if (this.status !== 'paused_limit') {
         this.status = isError ? 'error' : 'idle'
-        if (isError) this.lastError = resultText || 'Claude returned an error'
+        if (isError) {
+          const errText = resultText || 'Claude returned an error'
+          this.lastError = isAuthFailureMessage(errText)
+            ? formatAuthFailureMessage(errText)
+            : errText
+          if (isAuthFailureMessage(errText)) {
+            this.emit('message', {
+              id: `auth-${Date.now()}`,
+              role: 'system',
+              text: this.lastError,
+              timestamp: new Date().toISOString(),
+              meta: 'error'
+            } satisfies ChatMessage)
+          }
+        }
       }
       this.emitRuntime()
     }

@@ -15,6 +15,7 @@ import { SessionRunner, isLocalSlashCommand } from './sessionRunner'
 import { findClaudeExecutable } from './finder'
 import { discoverSlashCommands } from './slashDiscovery'
 import { getClaudeUsage } from './usageService'
+import { getClaudeAuthStatus, startClaudeLogin } from './authService'
 import { transcriptHasSessionLimit, lastAssistantMessage, parseResetFromLimitText } from '../../shared/sessionLimit'
 import { pickFutureResetMs } from '../../shared/limitResume'
 
@@ -60,6 +61,14 @@ export class SessionManager {
 
   async findClaude(): Promise<string | null> {
     return findClaudeExecutable()
+  }
+
+  async getAuthStatus() {
+    return getClaudeAuthStatus()
+  }
+
+  async startClaudeLogin() {
+    return startClaudeLogin()
   }
 
   async getUsage(force = false) {
