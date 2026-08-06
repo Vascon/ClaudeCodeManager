@@ -30,6 +30,8 @@ const api: Api = {
   getUsage: (force) => ipcRenderer.invoke('get-usage', force),
   pickFolder: () => ipcRenderer.invoke('pick-folder'),
   listSlashCommands: (cwd) => ipcRenderer.invoke('list-slash-commands', cwd),
+  getResumeSettings: () => ipcRenderer.invoke('get-resume-settings'),
+  setResumeSettings: (patch) => ipcRenderer.invoke('set-resume-settings', patch),
   onSessionEvent: (cb) => {
     const listener = (_event: Electron.IpcRendererEvent, payload: SessionEvent) => cb(payload)
     ipcRenderer.on('session-event', listener)

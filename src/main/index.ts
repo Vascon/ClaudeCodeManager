@@ -1,10 +1,34 @@
-import { app, BrowserWindow, ipcMain, shell } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import { join } from 'path'
 import { existsSync } from 'fs'
 import { SessionManager } from './claude/sessionManager'
-import type { ClaudeSessionInfo, NewSessionRequest, PromptDecision, SendPromptRequest } from '../shared/types'
+import type {
+  ClaudeSessionInfo,
+  NewSessionRequest,
+  PromptDecision,
+  SendPromptRequest,
+  SessionEvent
+} from '../shared/types'
+import type { ResumeSettings } from '../shared/resumeStrategy'
+import { setUserDataDir } from '../shared/appPaths'
+
+// The CLI computes this path itself (it has no Electron); pin the shared store to
+// Electron's own answer so both front-ends read and write the same file.
+setUserDataDir(app.getPath('userData'))
 
 const manager = new SessionManager()
+const windows: BrowserWindow[] = []
+
+manager.on('session-event', (event: SessionEvent) => {
+  for (const win of windows) {
+    if (!win.isDestroyed()) win.webContents.send('session-event', event)
+  }
+})
+
+async function pickFolder(): Promise<string | null> {
+  const result = await dialog.showOpenDialog({ properties: ['openDirectory'] })
+  return result.canceled ? null : result.filePaths[0] ?? null
+}
 
 function resolveIcon(): string | undefined {
   const candidates = [
@@ -41,7 +65,11 @@ function createWindow(): BrowserWindow {
     win.show()
   })
 
-  manager.attachWindow(win)
+  windows.push(win)
+  win.on('closed', () => {
+    const i = windows.indexOf(win)
+    if (i >= 0) windows.splice(i, 1)
+  })
 
   win.webContents.setWindowOpenHandler(({ url }) => {
     shell.openExternal(url)
@@ -90,8 +118,12 @@ function registerIpc(): void {
   ipcMain.handle('get-auth-status', () => manager.getAuthStatus())
   ipcMain.handle('start-claude-login', () => manager.startClaudeLogin())
   ipcMain.handle('get-usage', (_e, force?: boolean) => manager.getUsage(Boolean(force)))
-  ipcMain.handle('pick-folder', () => manager.pickFolder())
+  ipcMain.handle('pick-folder', () => pickFolder())
   ipcMain.handle('list-slash-commands', (_e, cwd?: string) => manager.listSlashCommands(cwd))
+  ipcMain.handle('get-resume-settings', () => manager.getResumeSettings())
+  ipcMain.handle('set-resume-settings', (_e, patch: Partial<ResumeSettings>) =>
+    manager.updateResumeSettings(patch)
+  )
 }
 
 app.whenReady().then(() => {

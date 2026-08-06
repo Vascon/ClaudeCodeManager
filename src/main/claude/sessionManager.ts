@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto'
-import { dialog, BrowserWindow } from 'electron'
+import { EventEmitter } from 'events'
 import type {
   ChatMessage,
   ClaudeSessionInfo,
@@ -16,30 +16,75 @@ import { findClaudeExecutable } from './finder'
 import { discoverSlashCommands } from './slashDiscovery'
 import { getClaudeUsage } from './usageService'
 import { getClaudeAuthStatus, startClaudeLogin } from './authService'
-import { transcriptHasSessionLimit, lastAssistantMessage, parseResetFromLimitText } from '../../shared/sessionLimit'
+import {
+  transcriptHasSessionLimit,
+  lastAssistantMessage,
+  parseResetFromLimitText,
+  isSessionLimitMessage
+} from '../../shared/sessionLimit'
 import { pickFutureResetMs } from '../../shared/limitResume'
+import {
+  classifyWorkState,
+  shouldAutoResume,
+  shouldPrepareForLimit,
+  type ResumeSettings
+} from '../../shared/resumeStrategy'
+import {
+  clearHandoff,
+  getHandoff,
+  getResumeSettings,
+  saveHandoff,
+  setResumeSettings
+} from '../settingsStore'
 
-export class SessionManager {
+/** Interval the GUI renderer polls usage at; the CLI reuses it for its own poll. */
+export const USAGE_POLL_INTERVAL_MS = 60_000
+
+/**
+ * Everything the manager can do, with no UI attached. Both front-ends — the
+ * Electron window and the `claude-manager` CLI — drive this same object, so
+ * session handling, limit pauses and auto-resume have exactly one implementation.
+ *
+ * Emits a single `session-event` carrying the {@link SessionEvent} union.
+ */
+/** Compare directories the way both platforms actually behave. */
+function normalizeDirPath(raw: string | null | undefined): string {
+  if (!raw) return ''
+  const unified = raw.replace(/\\/g, '/').replace(/\/+$/, '')
+  return process.platform === 'win32' ? unified.toLowerCase() : unified
+}
+
+export class SessionManager extends EventEmitter {
   private runners = new Map<string, SessionRunner>()
   /** temp UUID → real Claude session id after system/init */
   private sessionAliases = new Map<string, string>()
   /** In-memory only — never persisted to disk */
   private autoResumeFlags = new Map<string, boolean>()
-  private windows: BrowserWindow[] = []
-
-  attachWindow(win: BrowserWindow): void {
-    this.windows.push(win)
-    win.on('closed', () => {
-      this.windows = this.windows.filter((w) => w !== win)
-    })
-  }
+  private usageTimer: NodeJS.Timeout | null = null
 
   private broadcast(event: SessionEvent): void {
-    for (const win of this.windows) {
-      if (!win.isDestroyed()) {
-        win.webContents.send('session-event', event)
-      }
+    this.emit('session-event', event)
+  }
+
+  /**
+   * Keep pause countdowns and limit preparation running without a UI driving it.
+   * The GUI gets this for free from the renderer's usage poll; the CLI has no
+   * renderer, so it starts the same loop here.
+   */
+  startUsagePolling(intervalMs = USAGE_POLL_INTERVAL_MS): void {
+    if (this.usageTimer) return
+    const tick = (): void => {
+      void this.getUsage().catch(() => undefined)
     }
+    this.usageTimer = setInterval(tick, intervalMs)
+    this.usageTimer.unref?.()
+    tick()
+  }
+
+  stopUsagePolling(): void {
+    if (!this.usageTimer) return
+    clearInterval(this.usageTimer)
+    this.usageTimer = null
   }
 
   private resolveSessionId(sessionId: string): string {
@@ -53,6 +98,16 @@ export class SessionManager {
 
   async listSessions(): Promise<ClaudeSessionInfo[]> {
     return discoverSessions()
+  }
+
+  /**
+   * Sessions whose transcript was recorded in `cwd`, newest first. This is what
+   * `claude --continue` / `--resume` pick from when run inside a project.
+   */
+  async listSessionsForCwd(cwd: string): Promise<ClaudeSessionInfo[]> {
+    const target = normalizeDirPath(cwd)
+    const all = await discoverSessions()
+    return all.filter((s) => normalizeDirPath(s.cwd) === target)
   }
 
   async getTranscript(sessionId: string, transcriptPath: string): Promise<ChatMessage[]> {
@@ -73,20 +128,51 @@ export class SessionManager {
 
   async getUsage(force = false) {
     const snap = await getClaudeUsage(force)
-    // Keep pause countdowns aligned with the sidebar usage bars.
+    const settings = getResumeSettings()
+    const windowResetAt = snap.fiveHour?.resetsAt ? Date.parse(snap.fiveHour.resetsAt) : null
+
     for (const runner of new Set(this.runners.values())) {
+      // Keep pause countdowns aligned with the sidebar usage bars.
       if (runner.getState().status === 'paused_limit') {
         runner.syncResumeFromUsage(snap)
+        continue
+      }
+      // Shrink the next resume while the cache is still warm and quota remains.
+      if (shouldPrepareForLimit(snap.fiveHour?.utilization, settings)) {
+        runner.prepareForLimit(Number.isFinite(windowResetAt) ? windowResetAt : null)
       }
     }
     return snap
   }
 
-  async pickFolder(): Promise<string | null> {
-    const result = await dialog.showOpenDialog({
-      properties: ['openDirectory']
-    })
-    return result.canceled ? null : result.filePaths[0] ?? null
+  getResumeSettings(): ResumeSettings {
+    return getResumeSettings()
+  }
+
+  updateResumeSettings(patch: Partial<ResumeSettings>): ResumeSettings {
+    return setResumeSettings(patch)
+  }
+
+  /**
+   * Whether a paused session is worth resuming. Reads the transcript rather than
+   * runtime state so it also works after an app restart.
+   */
+  private async decideAutoResume(
+    sessionId: string
+  ): Promise<{ resume: boolean; reason: string | null }> {
+    const settings = getResumeSettings()
+    if (!settings.skipWhenComplete) return { resume: true, reason: null }
+    try {
+      const resolved = this.resolveSessionId(sessionId)
+      const sessions = await discoverSessions()
+      const path = sessions.find((s) => s.sessionId === resolved)?.transcriptPath
+      if (!path) return { resume: true, reason: null }
+      const messages = await readTranscriptMessages(path)
+      return shouldAutoResume(classifyWorkState(messages, isSessionLimitMessage), settings)
+    } catch {
+      // Never let a failed check silently drop unfinished work.
+      return { resume: true, reason: null }
+    }
   }
 
   listSlashCommands(cwd?: string) {
@@ -163,9 +249,12 @@ export class SessionManager {
       })
       this.runners.set(session.sessionId, runner)
     } else {
+      // Only auto-resume is re-applied here. The transcript's model/mode describe the
+      // past, not the user's current choice: re-applying them on every sidebar click
+      // silently reverted an explicit model pick (e.g. back to Opus) and recycled the
+      // live process, forcing the next prompt into a cold `--resume`.
       runner.setAutoResume(enabled)
-      if (session.lastModel) await runner.setModel(session.lastModel)
-      if (session.lastPermissionMode) runner.setPermissionMode(session.lastPermissionMode)
+      runner.setCwd(session.cwd)
     }
 
     await this.armLimitPauseFromTranscript(session.sessionId, session.transcriptPath)
@@ -282,6 +371,10 @@ export class SessionManager {
       return
     }
 
+    // Runners created by a settings toggle fall back to the Electron cwd — make sure
+    // Claude actually spawns in the project folder (right CLAUDE.md, right files).
+    if (req.cwd) runner.setCwd(req.cwd)
+
     if (!runner.isAlive()) {
       await runner.start({
         resume: runner.canResumeSession(),
@@ -316,6 +409,55 @@ export class SessionManager {
       existingSession: false
     })
 
+    this.runners.set(tempId, runner)
+    // Do not spawn Claude yet — the user sends the first prompt from the composer.
+    this.broadcast({ type: 'runtime', state: runner.getState() })
+    return runner.getState()
+  }
+
+  async dispose(): Promise<void> {
+    this.stopUsagePolling()
+    const unique = new Set(this.runners.values())
+    for (const runner of unique) {
+      await runner.stop()
+    }
+    this.runners.clear()
+    this.sessionAliases.clear()
+    this.autoResumeFlags.clear()
+  }
+
+  private createRunner(
+    sessionId: string,
+    opts: {
+      cwd: string
+      autoResume?: boolean
+      permissionMode?: string
+      model?: string
+      existingSession?: boolean
+    }
+  ): SessionRunner {
+    const runner: SessionRunner = new SessionRunner(sessionId, {
+      cwd: opts.cwd,
+      autoResume: opts.autoResume,
+      permissionMode: opts.permissionMode,
+      model: opts.model,
+      existingSession: opts.existingSession,
+      resumeSettings: () => getResumeSettings(),
+      getHandoff: (): string | null => getHandoff(runner.getState().sessionId),
+      checkAutoResume: () => this.decideAutoResume(runner.getState().sessionId)
+    })
+
+    // Handoff notes outlive the app process: the pause is hours long.
+    runner.on('handoff', (summary: string) => {
+      saveHandoff(runner.getState().sessionId, summary)
+    })
+    runner.on('handoff-consumed', () => {
+      clearHandoff(runner.getState().sessionId)
+    })
+
+    // Every runner needs this, not just newSession(): whenever Claude binds a real
+    // session id the manager must re-key it, otherwise the tab is orphaned and the
+    // user re-sends prompts that already ran.
     runner.on('session-id', (realId: string, previous: string) => {
       if (realId === previous) return
       this.runners.delete(previous)
@@ -343,40 +485,6 @@ export class SessionManager {
       this.broadcast({ type: 'runtime', state: runner.getState() })
     })
 
-    this.runners.set(tempId, runner)
-    // Do not spawn Claude yet — the user sends the first prompt from the composer.
-    this.broadcast({ type: 'runtime', state: runner.getState() })
-    return runner.getState()
-  }
-
-  async dispose(): Promise<void> {
-    const unique = new Set(this.runners.values())
-    for (const runner of unique) {
-      await runner.stop()
-    }
-    this.runners.clear()
-    this.sessionAliases.clear()
-    this.autoResumeFlags.clear()
-  }
-
-  private createRunner(
-    sessionId: string,
-    opts: {
-      cwd: string
-      autoResume?: boolean
-      permissionMode?: string
-      model?: string
-      existingSession?: boolean
-    }
-  ): SessionRunner {
-    const runner = new SessionRunner(sessionId, {
-      cwd: opts.cwd,
-      autoResume: opts.autoResume,
-      permissionMode: opts.permissionMode,
-      model: opts.model,
-      existingSession: opts.existingSession
-    })
-
     runner.on('runtime', (state: SessionRuntimeState) => {
       this.broadcast({ type: 'runtime', state })
     })
@@ -386,8 +494,24 @@ export class SessionManager {
     runner.on('tool', (message: ChatMessage) => {
       this.broadcast({ type: 'tool', sessionId: runner.getState().sessionId, message })
     })
+    runner.on(
+      'tool-result',
+      (payload: { toolUseId: string; output: string; isError: boolean }) => {
+        this.broadcast({
+          type: 'tool-result',
+          sessionId: runner.getState().sessionId,
+          ...payload
+        })
+      }
+    )
     runner.on('log', (text: string) => {
       this.broadcast({ type: 'log', sessionId: runner.getState().sessionId, text })
+    })
+    runner.on('auth-failed', (message: string) => {
+      this.broadcast({ type: 'auth-failed', sessionId: runner.getState().sessionId, message })
+    })
+    runner.on('auth-ok', () => {
+      this.broadcast({ type: 'auth-ok', sessionId: runner.getState().sessionId })
     })
 
     return runner

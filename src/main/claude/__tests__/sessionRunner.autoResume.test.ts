@@ -11,7 +11,8 @@ const getCachedClaudeUsage = vi.fn()
 const getClaudeUsage = vi.fn()
 
 vi.mock('../finder', () => ({
-  findClaudeExecutable: vi.fn(async () => 'C:\\fake\\claude.exe')
+  findClaudeExecutable: vi.fn(async () => 'C:\\fake\\claude.exe'),
+  claudeSupportsFlag: vi.fn(async () => true)
 }))
 
 vi.mock('../usageService', () => ({

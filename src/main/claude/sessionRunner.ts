@@ -23,12 +23,22 @@ import {
   shouldReplaceResumeAt,
   type ResumeSource
 } from '../../shared/limitResume'
-import { findClaudeExecutable } from './finder'
+import {
+  DEFAULT_RESUME_SETTINGS,
+  HANDOFF_REQUEST_PROMPT,
+  buildHandoffResumePrompt,
+  type ResumeSettings
+} from '../../shared/resumeStrategy'
+import { clampToolOutput, formatToolCall } from '../../shared/toolDisplay'
+import { claudeSupportsFlag, findClaudeExecutable } from './finder'
 import { getCachedClaudeUsage, getClaudeUsage } from './usageService'
 import { formatAuthFailureMessage, isAuthFailureMessage } from './authMessages'
 
 const RESUME_PROMPT =
   'Continue exactly where you left off. The previous turn was interrupted because a usage limit was reached and has now reset. Do not restart the task from scratch — pick up mid-work using the existing conversation context and finish what was in progress.'
+
+/** How long to let the CLI wind down a turn after an interrupt before killing it. */
+const CANCEL_SETTLE_MS = 4000
 
 const LIMIT_PATTERNS = [
   /you'?ve hit your? (?:usage )?limit/i,
@@ -50,6 +60,12 @@ export interface RunnerOptions {
   initialPrompt?: string
   /** True when sessionId is an existing Claude Code session (safe to --resume). */
   existingSession?: boolean
+  /** Current cost-control settings (read fresh on every use). */
+  resumeSettings?: () => ResumeSettings
+  /** Handoff note captured before the limit, if any. */
+  getHandoff?: () => string | null
+  /** Veto point for auto-resume — lets the manager inspect the transcript first. */
+  checkAutoResume?: () => Promise<{ resume: boolean; reason: string | null }>
 }
 
 export class SessionRunner extends EventEmitter {
@@ -78,6 +94,19 @@ export class SessionRunner extends EventEmitter {
   private pendingPrompts = new Map<string, PendingUserPrompt & { rawInput: Record<string, unknown> }>()
   /** Set after Claude emits system/init — required before --resume is safe. */
   private sessionBound = false
+  /** True between sending a prompt and Claude's `result` for that turn. */
+  private turnActive = false
+  /** Spawn-only setting changed mid-turn — recycle the process once the turn ends. */
+  private pendingRespawn = false
+  /** Prompts to run before the limit lands (handoff note, /compact), in order. */
+  private prepareQueue: string[] = []
+  /** Reset time of the window we already prepared for — prepare once per window. */
+  private preparedForResetAt: number | null = null
+  private capturingHandoff = false
+  private handoffBuffer: string | null = null
+  private resumeSettings: () => ResumeSettings
+  private getHandoff: () => string | null
+  private checkAutoResume: () => Promise<{ resume: boolean; reason: string | null }>
 
   constructor(sessionId: string, opts: RunnerOptions) {
     super()
@@ -87,6 +116,9 @@ export class SessionRunner extends EventEmitter {
     this.autoResume = opts.autoResume ?? false
     this.model = sanitizePreferredModel(opts.model ?? null)
     this.sessionBound = Boolean(opts.existingSession)
+    this.resumeSettings = opts.resumeSettings ?? (() => DEFAULT_RESUME_SETTINGS)
+    this.getHandoff = opts.getHandoff ?? (() => null)
+    this.checkAutoResume = opts.checkAutoResume ?? (async () => ({ resume: true, reason: null }))
   }
 
   getState(): SessionRuntimeState {
@@ -216,15 +248,7 @@ export class SessionRunner extends EventEmitter {
       return
     }
     this.model = next
-    // Model is only applied at spawn — drop the live process so the next turn uses it
-    if (this.isAlive()) {
-      await this.stopProcess()
-      if (this.status === 'running' || this.status === 'waiting' || this.status === 'resuming') {
-        this.status = 'idle'
-        this.thinkingLabel = null
-        this.pendingPrompts.clear()
-      }
-    }
+    await this.recycleForSpawnSetting()
     this.emitRuntime()
   }
 
@@ -234,15 +258,113 @@ export class SessionRunner extends EventEmitter {
   }
 
   async setFastMode(enabled: boolean): Promise<void> {
-    this.fastMode = enabled
-    if (this.isAlive()) {
-      await this.stopProcess()
-      if (this.status === 'running' || this.status === 'waiting' || this.status === 'resuming') {
-        this.status = 'idle'
-        this.thinkingLabel = null
-        this.pendingPrompts.clear()
-      }
+    if (enabled === this.fastMode) {
+      this.emitRuntime()
+      return
     }
+    this.fastMode = enabled
+    await this.recycleForSpawnSetting()
+    this.emitRuntime()
+  }
+
+  /** Point the next spawn at a different folder (ignored while a process is live). */
+  setCwd(cwd: string): void {
+    if (!cwd || cwd === this.cwd || this.isAlive()) return
+    this.cwd = cwd
+  }
+
+  /**
+   * Model and fast-mode are only read at spawn time, so the process has to be
+   * recycled for them to take effect. Killing it mid-turn throws away tokens the
+   * running turn was already billed for, so defer until the turn ends.
+   */
+  private async recycleForSpawnSetting(): Promise<void> {
+    if (!this.isAlive()) return
+    if (this.turnActive) {
+      this.pendingRespawn = true
+      return
+    }
+    await this.stopProcess()
+    if (this.status === 'running' || this.status === 'resuming' || this.status === 'waiting') {
+      this.status = 'idle'
+      this.thinkingLabel = null
+      this.pendingPrompts.clear()
+    }
+  }
+
+  /**
+   * Shrink what the next resume will have to re-read, while the prompt cache is
+   * still warm and quota still remains. Doing this *after* the limit lands would
+   * cost the very full-context read it is meant to avoid.
+   *
+   * Returns true when preparation was queued.
+   */
+  prepareForLimit(windowResetAtMs: number | null): boolean {
+    const settings = this.resumeSettings()
+    if (!settings.autoCompact && !settings.handoffResume) return false
+    // Only a live session can be prepared — spawning one just to compact would
+    // itself pay for a cold context load.
+    if (!this.isAlive() || this.status === 'paused_limit') return false
+    if (this.preparedForResetAt !== null && this.preparedForResetAt === windowResetAtMs) return false
+
+    const steps: string[] = []
+    // Handoff first: it needs the full context, which /compact would throw away.
+    if (settings.handoffResume) steps.push(HANDOFF_REQUEST_PROMPT)
+    if (settings.autoCompact) steps.push('/compact')
+    if (steps.length === 0) return false
+
+    this.preparedForResetAt = windowResetAtMs
+    this.prepareQueue.push(...steps)
+
+    const what = [
+      settings.handoffResume ? 'capturing a handoff note' : null,
+      settings.autoCompact ? 'compacting the context' : null
+    ]
+      .filter(Boolean)
+      .join(' and ')
+    this.emit('message', {
+      id: `prepare-${Date.now()}`,
+      role: 'system',
+      text: `Approaching the 5-hour limit — ${what} now, while the prompt cache is still warm. This makes the resume after reset far cheaper.`,
+      timestamp: new Date().toISOString(),
+      meta: 'prepare'
+    } satisfies ChatMessage)
+
+    this.pumpPrepareQueue()
+    return true
+  }
+
+  private pumpPrepareQueue(): void {
+    if (this.turnActive || this.prepareQueue.length === 0) return
+    if (!this.process?.stdin.writable) {
+      this.prepareQueue = []
+      this.capturingHandoff = false
+      return
+    }
+    const next = this.prepareQueue.shift()!
+    if (next === HANDOFF_REQUEST_PROMPT) {
+      this.capturingHandoff = true
+      this.handoffBuffer = null
+    }
+    this.writeUserMessage(next)
+    this.status = 'running'
+    this.turnActive = true
+    this.thinkingLabel = next === '/compact' ? 'compacting context…' : 'writing handoff note…'
+    this.emitRuntime()
+  }
+
+  private writeUserMessage(text: string): void {
+    if (!this.process?.stdin.writable) return
+    this.process.stdin.write(
+      JSON.stringify({ type: 'user', message: { role: 'user', content: text } }) + '\n'
+    )
+  }
+
+  private async flushPendingRespawn(): Promise<void> {
+    if (!this.pendingRespawn || this.turnActive) return
+    this.pendingRespawn = false
+    if (!this.isAlive()) return
+    await this.stopProcess()
     this.emitRuntime()
   }
 
@@ -272,6 +394,14 @@ export class SessionRunner extends EventEmitter {
       'stdio'
     ]
 
+    // Keeps cwd / env / git status out of the cached system prompt. Those sections
+    // change while the agent edits files, so leaving them in the prefix means every
+    // respawn (Stop, model switch, limit resume) misses the prompt cache and re-bills
+    // the whole context at write price instead of reading it back at 0.1x.
+    if (await claudeSupportsFlag('--exclude-dynamic-system-prompt-sections')) {
+      args.push('--exclude-dynamic-system-prompt-sections')
+    }
+
     if (opts.resume) {
       args.push('--resume', this.sessionId)
     }
@@ -293,6 +423,8 @@ export class SessionRunner extends EventEmitter {
     this.lastError = null
     this.pendingResumePrompt = Boolean(opts.isLimitResume)
     this.pendingPrompts.clear()
+    this.pendingRespawn = false
+    this.turnActive = false
     this.emitRuntime()
 
     this.process = spawn(claude, args, {
@@ -325,6 +457,11 @@ export class SessionRunner extends EventEmitter {
     this.process.on('close', (code) => {
       this.process = null
       this.pendingPrompts.clear()
+      this.turnActive = false
+      this.pendingRespawn = false
+      this.prepareQueue = []
+      this.capturingHandoff = false
+      this.handoffBuffer = null
       if (this.closed) return
       if (this.cancelling) return
 
@@ -354,8 +491,10 @@ export class SessionRunner extends EventEmitter {
     })
 
     // Give the process a moment, then send prompt if any
-    const prompt = opts.isLimitResume ? RESUME_PROMPT : opts.prompt
+    const prompt = opts.prompt ?? (opts.isLimitResume ? RESUME_PROMPT : undefined)
     if (prompt) {
+      // Claim the turn now so a setting change in the send delay can't recycle the process.
+      this.turnActive = true
       setTimeout(() => {
         try {
           this.sendPrompt(prompt)
@@ -412,6 +551,7 @@ export class SessionRunner extends EventEmitter {
 
     this.process.stdin.write(payload + '\n')
     this.status = 'running'
+    this.turnActive = true
     this.thinkingLabel = 'working…'
     this.cancelling = false
     this.emit('message', {
@@ -505,13 +645,12 @@ export class SessionRunner extends EventEmitter {
 
     this.cancelling = true
     this.clearResumeTimer()
-    // Prefer a clean interrupt so Anthropic can stop sooner; then kill the process.
-    try {
-      this.writeControlInterrupt()
-    } catch {
-      // ignore
-    }
-    // Best-effort deny so Claude doesn't hang if stop is slow
+    // Stop is a user override — drop any queued limit preparation with it.
+    this.prepareQueue = []
+    this.capturingHandoff = false
+    this.handoffBuffer = null
+
+    // Release anything Claude is blocked on, then ask it to end the turn.
     for (const [requestId] of this.pendingPrompts) {
       try {
         this.writeControlDeny(requestId, 'Cancelled by user')
@@ -520,10 +659,26 @@ export class SessionRunner extends EventEmitter {
       }
     }
     this.pendingPrompts.clear()
-    // Brief pause so interrupt can flush before hard kill
-    await new Promise((r) => setTimeout(r, 150))
-    await this.stopProcess()
+
+    let interrupted = false
+    try {
+      this.writeControlInterrupt()
+      interrupted = true
+    } catch {
+      // ignore — fall back to killing the process
+    }
+
+    // Keep the CLI alive when it honours the interrupt: the live process holds the
+    // warm prompt cache and the bound session, so the next prompt costs a cache read.
+    // Killing it forces the next prompt into a cold `--resume` that re-sends the
+    // whole transcript as freshly cached input.
+    const settled = interrupted ? await this.waitForTurnEnd(CANCEL_SETTLE_MS) : false
+    if (!settled) {
+      await this.stopProcess()
+    }
+
     this.cancelling = false
+    this.turnActive = false
     this.status = 'idle'
     this.thinkingLabel = null
     this.lastError = null
@@ -535,6 +690,32 @@ export class SessionRunner extends EventEmitter {
       meta: 'cancelled'
     } satisfies ChatMessage)
     this.emitRuntime()
+  }
+
+  /**
+   * Resolve true when the CLI reported the turn ended and the process is still
+   * usable; false when it died or ignored the interrupt within `timeoutMs`.
+   */
+  private waitForTurnEnd(timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs
+    return new Promise((resolve) => {
+      const tick = (): void => {
+        if (!this.isAlive()) {
+          resolve(false)
+          return
+        }
+        if (!this.turnActive) {
+          resolve(true)
+          return
+        }
+        if (Date.now() >= deadline) {
+          resolve(false)
+          return
+        }
+        setTimeout(tick, 100)
+      }
+      tick()
+    })
   }
 
   private writeControlInterrupt(): void {
@@ -701,31 +882,43 @@ export class SessionRunner extends EventEmitter {
     if (type === 'assistant' || type === 'user') {
       const message = obj.message as { content?: unknown; role?: string } | undefined
       const text = flattenContent(message?.content)
-      if (!text && type === 'user') return
 
-      const toolUse = Array.isArray(message?.content)
-        ? (message!.content as { type?: string; name?: string }[]).find((b) => b.type === 'tool_use')
-        : undefined
+      // Tool results arrive as user messages — attach them to the row that ran the tool.
+      if (type === 'user') {
+        this.emitToolResults(message?.content)
+        if (!text) return
+      }
 
-      if (toolUse?.name) {
-        // AskUserQuestion is surfaced as an interactive card via control_request
-        if (toolUse.name !== 'AskUserQuestion') {
-          this.emit('tool', {
-            id: String(obj.uuid ?? `tool-${Date.now()}`),
-            role: 'tool',
-            text: text || `Used ${toolUse.name}`,
-            timestamp: new Date().toISOString(),
-            toolName: toolUse.name,
-            meta: `Used ${toolUse.name}`
-          } satisfies ChatMessage)
-        }
-      } else if (type === 'assistant' && text) {
+      // Claude's prose and its tool calls are separate rows, like the official app.
+      if (type === 'assistant' && text) {
         this.lastEmittedText = text
+        // The handoff turn's assistant text is the note we resume from later.
+        if (this.capturingHandoff) this.handoffBuffer = text
         this.emit('message', {
           id: String(obj.uuid ?? `asst-${Date.now()}`),
           role: 'assistant',
           text,
           timestamp: new Date().toISOString()
+        } satisfies ChatMessage)
+      }
+
+      for (const toolUse of collectToolUses(message?.content)) {
+        // AskUserQuestion is surfaced as an interactive card via control_request
+        if (toolUse.name === 'AskUserQuestion') continue
+        const display = formatToolCall(toolUse.name, toolUse.input, this.cwd)
+        this.emit('tool', {
+          id: `${String(obj.uuid ?? 'tool')}-${toolUse.id ?? Date.now()}`,
+          role: 'tool',
+          text: '',
+          timestamp: new Date().toISOString(),
+          toolName: toolUse.name,
+          tool: {
+            name: toolUse.name,
+            toolUseId: toolUse.id,
+            summary: display.summary,
+            body: display.body,
+            format: display.format
+          }
         } satisfies ChatMessage)
       }
 
@@ -737,6 +930,14 @@ export class SessionRunner extends EventEmitter {
     if (type === 'result') {
       const isError = Boolean(obj.is_error)
       const resultText = typeof obj.result === 'string' ? obj.result : ''
+
+      // A cancelled turn ends with an "interrupted" result — that is the expected
+      // outcome of Stop, not an error worth surfacing.
+      if (this.cancelling) {
+        this.turnActive = false
+        this.thinkingLabel = null
+        return
+      }
       // stream-json already emits assistant text; result often duplicates it
       if (resultText && resultText.trim() !== (this.lastEmittedText ?? '').trim()) {
         this.lastEmittedText = resultText
@@ -762,17 +963,25 @@ export class SessionRunner extends EventEmitter {
       }
 
       this.thinkingLabel = null
+      this.turnActive = false
       this.detectLimitFromText(resultText)
       this.detectLimitFromText(typeof obj.error === 'string' ? obj.error : '')
 
       if (this.status !== 'paused_limit') {
         this.status = isError ? 'error' : 'idle'
+        if (!isError) {
+          // A clean turn is proof the CLI's credentials still work.
+          this.emit('auth-ok')
+        }
         if (isError) {
           const errText = resultText || 'Claude returned an error'
           this.lastError = isAuthFailureMessage(errText)
             ? formatAuthFailureMessage(errText)
             : errText
           if (isAuthFailureMessage(errText)) {
+            // `claude auth status` can still report a live login while the token is
+            // dead, so the UI is told directly rather than waiting for the poll.
+            this.emit('auth-failed', errText)
             this.emit('message', {
               id: `auth-${Date.now()}`,
               role: 'system',
@@ -783,8 +992,39 @@ export class SessionRunner extends EventEmitter {
           }
         }
       }
+      this.finishHandoffCapture()
       this.emitRuntime()
+      void this.flushPendingRespawn()
+      this.pumpPrepareQueue()
     }
+  }
+
+  /** Emit each tool_result so the chat can fill in the matching tool row. */
+  private emitToolResults(content: unknown): void {
+    if (!Array.isArray(content)) return
+    for (const block of content) {
+      if (!block || typeof block !== 'object') continue
+      const b = block as Record<string, unknown>
+      if (b.type !== 'tool_result') continue
+      const toolUseId = typeof b.tool_use_id === 'string' ? b.tool_use_id : null
+      if (!toolUseId) continue
+      const output = toolResultText(b.content)
+      if (!output) continue
+      this.emit('tool-result', {
+        toolUseId,
+        output: clampToolOutput(output),
+        isError: b.is_error === true
+      })
+    }
+  }
+
+  private finishHandoffCapture(): void {
+    if (!this.capturingHandoff) return
+    this.capturingHandoff = false
+    const note = this.handoffBuffer?.trim()
+    this.handoffBuffer = null
+    if (!note) return
+    this.emit('handoff', note)
   }
 
   private handleControlRequest(obj: Record<string, unknown>): void {
@@ -1079,21 +1319,55 @@ export class SessionRunner extends EventEmitter {
   private async performAutoResume(): Promise<void> {
     if (!this.autoResume) return
     this.clearResumeTimer()
+
+    // Resuming re-reads the whole transcript at cache-write price. Don't pay that
+    // for work that was already finished when the limit landed.
+    let verdict: { resume: boolean; reason: string | null }
+    try {
+      verdict = await this.checkAutoResume()
+    } catch {
+      verdict = { resume: true, reason: null }
+    }
+    if (!verdict.resume) {
+      this.resumeAt = null
+      this.status = 'idle'
+      this.thinkingLabel = null
+      this.emit('message', {
+        id: `resume-skip-${Date.now()}`,
+        role: 'system',
+        text: `${verdict.reason ?? 'Auto-resume skipped.'} Send a prompt to continue anyway.`,
+        timestamp: new Date().toISOString(),
+        meta: 'resume-skipped'
+      } satisfies ChatMessage)
+      this.emitRuntime()
+      return
+    }
+
     this.resumeAt = null
     this.status = 'resuming'
     this.thinkingLabel = 'resuming after limit reset…'
     this.emitRuntime()
 
+    const handoff = this.resumeSettings().handoffResume ? this.getHandoff() : null
+
     this.emit('message', {
       id: `resume-${Date.now()}`,
       role: 'system',
-      text: 'Usage limit reset. Resuming session from the exact point it stopped…',
+      text: handoff
+        ? 'Usage limit reset. Continuing in a fresh session from the handoff note — this skips reloading the old transcript.'
+        : 'Usage limit reset. Resuming session from the exact point it stopped…',
       timestamp: new Date().toISOString(),
       meta: 'resume'
     } satisfies ChatMessage)
 
     try {
-      await this.start({ resume: true, isLimitResume: true })
+      if (handoff) {
+        // Fresh session: a few thousand tokens instead of the whole transcript.
+        await this.start({ resume: false, prompt: buildHandoffResumePrompt(handoff) })
+        this.emit('handoff-consumed')
+      } else {
+        await this.start({ resume: true, isLimitResume: true })
+      }
     } catch (e) {
       this.lastError = e instanceof Error ? e.message : String(e)
       if (this.autoResume) {
@@ -1122,6 +1396,42 @@ export class SessionRunner extends EventEmitter {
     }
     this.emit('runtime', this.getState())
   }
+}
+
+export interface ToolUseBlock {
+  name: string
+  id?: string
+  input?: Record<string, unknown>
+}
+
+/** Every tool_use in a message — Claude can run several in one turn. */
+export function collectToolUses(content: unknown): ToolUseBlock[] {
+  if (!Array.isArray(content)) return []
+  const out: ToolUseBlock[] = []
+  for (const block of content) {
+    if (!block || typeof block !== 'object') continue
+    const b = block as Record<string, unknown>
+    if (b.type !== 'tool_use' || typeof b.name !== 'string' || !b.name) continue
+    out.push({
+      name: b.name,
+      id: typeof b.id === 'string' ? b.id : undefined,
+      input: (b.input as Record<string, unknown> | undefined) ?? undefined
+    })
+  }
+  return out
+}
+
+/** tool_result content is either a plain string or a list of text blocks. */
+function toolResultText(content: unknown): string {
+  if (typeof content === 'string') return content.trim()
+  if (!Array.isArray(content)) return ''
+  const parts: string[] = []
+  for (const block of content) {
+    if (!block || typeof block !== 'object') continue
+    const b = block as Record<string, unknown>
+    if (typeof b.text === 'string') parts.push(b.text)
+  }
+  return parts.join('\n').trim()
 }
 
 function flattenContent(content: unknown): string {

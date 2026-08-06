@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { EventEmitter } from 'events'
 
 vi.mock('../finder', () => ({
-  findClaudeExecutable: vi.fn(async () => 'C:\\fake\\claude.exe')
+  findClaudeExecutable: vi.fn(async () => 'C:\\fake\\claude.exe'),
+  claudeSupportsFlag: vi.fn(async () => true)
 }))
 
 vi.mock('../usageService', () => ({

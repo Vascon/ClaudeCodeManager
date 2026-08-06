@@ -130,6 +130,32 @@ export async function startClaudeLogin(): Promise<{ ok: boolean; message: string
   }
 }
 
+/**
+ * Terminal variant of {@link startClaudeLogin}: the CLI already owns a TTY, so the
+ * OAuth flow runs inline instead of opening a second console window.
+ */
+export async function runClaudeLoginInteractive(): Promise<{ ok: boolean; message: string }> {
+  const claude = await findClaudeExecutable()
+  if (!claude) {
+    return { ok: false, message: 'Claude Code CLI not found' }
+  }
+
+  return new Promise((resolve) => {
+    const child = spawn(claude, ['auth', 'login', '--claudeai'], {
+      stdio: 'inherit',
+      windowsHide: false
+    })
+    child.on('error', (e) => resolve({ ok: false, message: e.message }))
+    child.on('close', (code) =>
+      resolve(
+        code === 0
+          ? { ok: true, message: 'Signed in to Claude Code.' }
+          : { ok: false, message: `claude auth login exited with code ${code}` }
+      )
+    )
+  })
+}
+
 function hasEmptyCredentialsFile(): boolean {
   const path = join(homedir(), '.claude', '.credentials.json')
   if (!existsSync(path)) return false

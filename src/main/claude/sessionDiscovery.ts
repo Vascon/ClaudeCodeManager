@@ -234,13 +234,23 @@ export function deleteSessionFiles(session: Pick<ClaudeSessionInfo, 'sessionId' 
   }
 }
 
-/** Claude encodes paths like C--Projects-infra-config */
+/**
+ * Claude encodes the project path into the directory name by replacing every
+ * separator with `-`: `C--Projects-infra-config`, `-home-me-projects-infra`.
+ *
+ * Lossy by nature (a folder named `my-app` is indistinguishable from `my/app`),
+ * so this is only a fallback for transcripts that carry no `cwd`.
+ */
 function decodeProjectKey(key: string): string {
-  // Best-effort: C--Projects-foo -> C:\Projects\foo
+  // Windows: C--Projects-foo -> C:\Projects\foo
   if (/^[A-Za-z]--/.test(key)) {
     const drive = key[0]
     const rest = key.slice(3).replace(/-/g, '\\')
     return `${drive}:\\${rest}`
+  }
+  // POSIX: -home-me-projects-foo -> /home/me/projects/foo
+  if (key.startsWith('-')) {
+    return `/${key.slice(1).replace(/-/g, '/')}`
   }
   return key
 }

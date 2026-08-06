@@ -8,18 +8,35 @@ import type {
   PendingUserPrompt,
   PromptDecision,
   SessionEvent,
-  SessionRuntimeState
+  SessionRuntimeState,
+  ToolCallDetail
 } from '../../shared/types'
 import { filterSlashCommands, type SlashCommand } from '../../shared/slashCommands'
 import {
   MORE_MODELS,
+  PERMISSION_MODES as MODES,
   PRIMARY_MODELS,
   modelPillLabel,
   type ModelOption
 } from '../../shared/models'
 import { transcriptHasSessionLimit } from '../../shared/sessionLimit'
 import { BUFFER_MIN_MS, looksLikeFiveHourFallback } from '../../shared/limitResume'
-import { AutoResumeIcon, IconPlus, IconRefresh, IconSend, IconStop, IconFolder, IconSpark } from './icons'
+import {
+  DEFAULT_RESUME_SETTINGS,
+  MAX_PREPARE_THRESHOLD,
+  MIN_PREPARE_THRESHOLD,
+  type ResumeSettings
+} from '../../shared/resumeStrategy'
+import {
+  AutoResumeIcon,
+  IconChevron,
+  IconPlus,
+  IconRefresh,
+  IconSend,
+  IconStop,
+  IconFolder,
+  IconSpark
+} from './icons'
 import {
   ChatSkeleton,
   FooterStatusSkeleton,
@@ -27,15 +44,6 @@ import {
   SessionListSkeleton,
   UsagePanelSkeleton
 } from './Skeleton'
-
-const MODES = [
-  { value: 'acceptEdits', label: 'acceptEdits' },
-  { value: 'auto', label: 'auto' },
-  { value: 'plan', label: 'plan' },
-  { value: 'manual', label: 'manual' },
-  { value: 'dontAsk', label: 'dontAsk' },
-  { value: 'bypassPermissions', label: 'bypassPermissions' }
-]
 
 type OpenTab = {
   session: ClaudeSessionInfo
@@ -51,6 +59,8 @@ export default function App() {
   const [claudePath, setClaudePath] = useState<string | null>(null)
   const [authStatus, setAuthStatus] = useState<ClaudeAuthStatus | null>(null)
   const [authBusy, setAuthBusy] = useState(false)
+  /** Set when a turn actually failed on auth, even if `auth status` claims otherwise. */
+  const [authFailure, setAuthFailure] = useState<string | null>(null)
   const [usage, setUsage] = useState<ClaudeUsageSnapshot | null>(null)
   const [sessionsLoading, setSessionsLoading] = useState(true)
   const [usageLoading, setUsageLoading] = useState(true)
@@ -60,6 +70,8 @@ export default function App() {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [showNew, setShowNew] = useState(false)
+  const [showSettings, setShowSettings] = useState(false)
+  const [resumeSettings, setResumeSettings] = useState<ResumeSettings>(DEFAULT_RESUME_SETTINGS)
   const [newCwd, setNewCwd] = useState('')
   const [newModel, setNewModel] = useState('')
   const [newMode, setNewMode] = useState('acceptEdits')
@@ -168,6 +180,8 @@ export default function App() {
         const status = await window.api.getAuthStatus()
         if (status.loggedIn) {
           setError(null)
+          // A failed turn re-arms this if the new credentials still don't work.
+          setAuthFailure(null)
           break
         }
       }
@@ -187,6 +201,7 @@ export default function App() {
       .catch(() => setClaudePath(null))
       .finally(() => setCliLoading(false))
     void refreshAuth()
+    void window.api.getResumeSettings().then(setResumeSettings).catch(() => {})
     const usageKickoff = window.setTimeout(() => void refreshUsage(), 40)
     const sessionsTimer = setInterval(() => void refreshSessions(), 8000)
     const usageTimer = setInterval(() => void refreshUsage(), 120_000)
@@ -251,6 +266,15 @@ export default function App() {
         }
         return
       }
+      if (event.type === 'auth-failed') {
+        setAuthFailure(event.message)
+        void refreshAuth()
+        return
+      }
+      if (event.type === 'auth-ok') {
+        setAuthFailure(null)
+        return
+      }
       if (event.type === 'message' || event.type === 'tool') {
         setTabs((prev) => {
           let key = event.sessionId
@@ -281,9 +305,34 @@ export default function App() {
             }
           }
         })
+        return
+      }
+      if (event.type === 'tool-result') {
+        // Fill in the output on the row that ran the tool.
+        setTabs((prev) => {
+          const entry = Object.entries(prev).find(
+            ([key, t]) =>
+              key === event.sessionId ||
+              t.session.sessionId === event.sessionId ||
+              t.runtime?.sessionId === event.sessionId
+          )
+          if (!entry) return prev
+          const [key, tab] = entry
+          let changed = false
+          const messages = tab.messages.map((m) => {
+            if (m.tool?.toolUseId !== event.toolUseId || m.tool.output !== undefined) return m
+            changed = true
+            return {
+              ...m,
+              tool: { ...m.tool, output: event.output, outputIsError: event.isError }
+            }
+          })
+          if (!changed) return prev
+          return { ...prev, [key]: { ...tab, messages } }
+        })
       }
     })
-  }, [refreshSessions, patchRuntime, refreshUsage, activeId])
+  }, [refreshSessions, patchRuntime, refreshUsage, refreshAuth, activeId])
 
   useEffect(() => {
     if (!stickToBottom.current || !chatRef.current) return
@@ -350,6 +399,17 @@ export default function App() {
       setActiveId(session.sessionId)
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
+    }
+  }
+
+  const patchSettings = async (patch: Partial<ResumeSettings>) => {
+    // Optimistic so the toggle feels instant; the main process returns the clamped truth.
+    setResumeSettings((prev) => ({ ...prev, ...patch }))
+    try {
+      setResumeSettings(await window.api.setResumeSettings(patch))
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+      void window.api.getResumeSettings().then(setResumeSettings).catch(() => {})
     }
   }
 
@@ -651,6 +711,10 @@ export default function App() {
               <IconRefresh />
               Refresh sessions
             </button>
+            <button className="action-item" onClick={() => setShowSettings(true)}>
+              <IconSpark />
+              Limit &amp; cost settings
+            </button>
           </div>
 
           <div className="recents-header">
@@ -729,22 +793,30 @@ export default function App() {
                 <div className="sidebar-footer-status">
                   {!claudePath
                     ? 'Claude CLI not found'
-                    : authStatus && !authStatus.loggedIn
-                      ? 'CLI found · not logged in'
-                      : 'CLI connected'}
-                  {authStatus?.loggedIn && usage?.subscriptionType ? (
+                    : authFailure
+                      ? 'CLI session expired'
+                      : authStatus && !authStatus.loggedIn
+                        ? 'CLI found · not logged in'
+                        : 'CLI connected'}
+                  {!authFailure && authStatus?.loggedIn && usage?.subscriptionType ? (
                     <span className="sidebar-footer-plan"> · {formatPlan(usage.subscriptionType)}</span>
                   ) : null}
                 </div>
               )}
             </div>
           </div>
-          {authStatus && !authStatus.loggedIn && claudePath ? (
-            <div className="usage-panel usage-panel-empty usage-panel-auth">
+          {claudePath && (authFailure || (authStatus && !authStatus.loggedIn)) ? (
+            <div
+              className={`usage-panel usage-panel-empty usage-panel-auth ${
+                authFailure ? 'usage-panel-auth-expired' : ''
+              }`}
+            >
               <span>
-                {authStatus.credentialsEmpty
-                  ? 'CLI OAuth tokens missing (desktop Claude login does not count)'
-                  : 'Sign in to Claude Code CLI to run sessions'}
+                {authFailure
+                  ? 'Claude Code CLI session expired — sign in again to continue'
+                  : authStatus?.credentialsEmpty
+                    ? 'CLI OAuth tokens missing (desktop Claude login does not count)'
+                    : 'Sign in to Claude Code CLI to run sessions'}
               </span>
               <button
                 type="button"
@@ -753,7 +825,7 @@ export default function App() {
                 disabled={authBusy}
                 onClick={() => void loginClaude()}
               >
-                {authBusy ? 'Waiting for login…' : 'Login'}
+                {authBusy ? 'Waiting for login…' : authFailure ? 'Re-login' : 'Login'}
               </button>
             </div>
           ) : usageLoading ? (
@@ -806,11 +878,16 @@ export default function App() {
       </aside>
 
       <main className="main">
-        {claudePath && authStatus && !authStatus.loggedIn ? (
+        {claudePath && (authFailure || (authStatus && !authStatus.loggedIn)) ? (
           <div className="banner error auth-banner">
             <div>
-              <strong>Claude Code CLI is not logged in.</strong>{' '}
-              {authStatus.message ||
+              <strong>
+                {authFailure
+                  ? 'Claude Code CLI session expired.'
+                  : 'Claude Code CLI is not logged in.'}
+              </strong>{' '}
+              {authFailure ||
+                authStatus?.message ||
                 'The desktop Claude app uses a separate login and will not fix this.'}
             </div>
             <button
@@ -819,7 +896,11 @@ export default function App() {
               disabled={authBusy}
               onClick={() => void loginClaude()}
             >
-              {authBusy ? 'Waiting for login…' : 'Login with Claude Code CLI'}
+              {authBusy
+                ? 'Waiting for login…'
+                : authFailure
+                  ? 'Re-login with Claude Code CLI'
+                  : 'Login with Claude Code CLI'}
             </button>
           </div>
         ) : null}
@@ -882,20 +963,26 @@ export default function App() {
                     </p>
                   </div>
                 ) : (
-                  active.messages.map((m) => (
-                    <div key={m.id} className={`msg ${m.role}`}>
-                      <div className="msg-role">
-                        {m.role === 'user'
-                          ? 'You'
-                          : m.role === 'assistant'
-                            ? 'Claude'
-                            : m.role === 'tool'
-                              ? m.meta || 'Tool'
-                              : 'System'}
+                  active.messages.map((m) =>
+                    m.tool ? (
+                      <ToolCallRow key={m.id} tool={m.tool} />
+                    ) : (
+                      <div key={m.id} className={`msg ${m.role}`}>
+                        <div className="msg-role">
+                          {m.role === 'user'
+                            ? 'You'
+                            : m.role === 'assistant'
+                              ? 'Claude'
+                              : m.role === 'tool'
+                                ? m.meta || 'Tool'
+                                : 'System'}
+                        </div>
+                        <div className={`msg-body ${m.role === 'tool' ? 'tool-block' : ''}`}>
+                          {m.text}
+                        </div>
                       </div>
-                      <div className={`msg-body ${m.role === 'tool' ? 'tool-block' : ''}`}>{m.text}</div>
-                    </div>
-                  ))
+                    )
+                  )
                 )}
               </div>
             </div>
@@ -1183,6 +1270,94 @@ export default function App() {
               <button onClick={() => setShowNew(false)}>Cancel</button>
               <button className="primary" onClick={() => void createSession()}>
                 Start
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {showSettings ? (
+        <div className="modal-backdrop" onClick={() => setShowSettings(false)}>
+          <div
+            className="modal"
+            onClick={(e) => e.stopPropagation()}
+            style={{ width: 'min(600px, calc(100% - 32px))', maxHeight: '86vh', overflowY: 'auto' }}
+          >
+            <h3>Limit &amp; cost settings</h3>
+            <p style={{ fontSize: 12, color: 'var(--text-dim)', margin: '0 0 4px' }}>
+              Resuming after the 5-hour limit re-sends the whole transcript with an expired prompt
+              cache, so it is billed at write price instead of being read back at 0.1×. These
+              strategies run <strong>before</strong> the limit lands, while the cache is still warm.
+            </p>
+
+            <label className="setting-row">
+              <input
+                type="checkbox"
+                checked={resumeSettings.autoCompact}
+                onChange={(e) => void patchSettings({ autoCompact: e.target.checked })}
+              />
+              <span>
+                <strong>Compact before the limit</strong>
+                <span className="setting-hint">
+                  Runs /compact on the live session at the threshold. The context shrinks, so the
+                  resume — and every turn after it — reloads far less.
+                </span>
+              </span>
+            </label>
+
+            <label className="setting-row">
+              <input
+                type="checkbox"
+                checked={resumeSettings.handoffResume}
+                onChange={(e) => void patchSettings({ handoffResume: e.target.checked })}
+              />
+              <span>
+                <strong>Handoff note + fresh session</strong>
+                <span className="setting-hint">
+                  Captures a note on where the work stands, then resumes into a new session from
+                  that note instead of reloading the old transcript. Cheapest resume, but the
+                  previous conversation is not carried over.
+                </span>
+              </span>
+            </label>
+
+            <label className="setting-row">
+              <input
+                type="checkbox"
+                checked={resumeSettings.skipWhenComplete}
+                onChange={(e) => void patchSettings({ skipWhenComplete: e.target.checked })}
+              />
+              <span>
+                <strong>Don&apos;t auto-resume finished work</strong>
+                <span className="setting-hint">
+                  Reads the transcript tail and skips the resume when the task already looks done.
+                  Anything ambiguous still resumes.
+                </span>
+              </span>
+            </label>
+
+            <div style={{ opacity: resumeSettings.autoCompact || resumeSettings.handoffResume ? 1 : 0.5 }}>
+              <label style={{ fontSize: 12, color: 'var(--text-dim)' }}>
+                Prepare at {resumeSettings.prepareThreshold}% of the 5-hour window
+              </label>
+              <input
+                type="range"
+                min={MIN_PREPARE_THRESHOLD}
+                max={MAX_PREPARE_THRESHOLD}
+                value={resumeSettings.prepareThreshold}
+                disabled={!resumeSettings.autoCompact && !resumeSettings.handoffResume}
+                onChange={(e) => void patchSettings({ prepareThreshold: Number(e.target.value) })}
+                style={{ width: '100%' }}
+              />
+              <span className="setting-hint">
+                Earlier is safer (preparation itself costs a turn and needs quota left); later keeps
+                more of the conversation intact.
+              </span>
+            </div>
+
+            <div className="modal-actions">
+              <button className="primary" onClick={() => setShowSettings(false)}>
+                Done
               </button>
             </div>
           </div>
@@ -1658,6 +1833,73 @@ function AskPromptCard({
         </div>
       ) : null}
     </div>
+  )
+}
+
+/**
+ * One tool call as a collapsed row: the tool name plus what it actually did.
+ * Expanding shows the full input and whatever the tool returned.
+ */
+function ToolCallRow({ tool }: { tool: ToolCallDetail }): React.JSX.Element {
+  const hasDetail = Boolean(tool.body.trim() || tool.output?.trim())
+  const summary = tool.summary || tool.name
+
+  const header = (
+    <>
+      <span className="tool-chevron" aria-hidden="true">
+        <IconChevron />
+      </span>
+      <span className="tool-name">{tool.name}</span>
+      <span className="tool-summary" title={summary}>
+        {summary}
+      </span>
+      {tool.outputIsError ? <span className="tool-failed">failed</span> : null}
+    </>
+  )
+
+  if (!hasDetail) {
+    return <div className="tool-call tool-call-flat">{header}</div>
+  }
+
+  return (
+    <details className="tool-call">
+      <summary>{header}</summary>
+      <div className="tool-detail">
+        {tool.body.trim() ? (
+          <pre className={`tool-body tool-body-${tool.format}`}>
+            {tool.format === 'diff'
+              ? tool.body.split('\n').map((line, i) => (
+                  <span
+                    key={i}
+                    className={
+                      line.startsWith('+')
+                        ? 'diff-add'
+                        : line.startsWith('-')
+                          ? 'diff-del'
+                          : undefined
+                    }
+                  >
+                    {line}
+                    {'\n'}
+                  </span>
+                ))
+              : tool.format === 'bash'
+                ? tool.body.split('\n').map((line, i) => (
+                    <span key={i} className={line.startsWith('#') ? 'bash-comment' : undefined}>
+                      {line.startsWith('#') ? line : `$ ${line}`}
+                      {'\n'}
+                    </span>
+                  ))
+                : tool.body}
+          </pre>
+        ) : null}
+        {tool.output?.trim() ? (
+          <pre className={`tool-output ${tool.outputIsError ? 'tool-output-error' : ''}`}>
+            {tool.output}
+          </pre>
+        ) : null}
+      </div>
+    </details>
   )
 }
 

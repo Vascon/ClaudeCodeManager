@@ -22,6 +22,23 @@ export interface ClaudeSessionInfo {
   lastPermissionMode: string | null
 }
 
+import type { ToolBodyFormat } from './toolDisplay'
+
+/** Everything the chat needs to render one tool call as a collapsible row. */
+export interface ToolCallDetail {
+  name: string
+  /** Claude's tool_use id — used to attach the result when it arrives. */
+  toolUseId?: string
+  /** One-line label for the collapsed row (the command, the file, the query). */
+  summary: string
+  /** Full input, shown when expanded. */
+  body: string
+  format: ToolBodyFormat
+  /** Tool result, filled in once the tool has run. */
+  output?: string
+  outputIsError?: boolean
+}
+
 export interface ChatMessage {
   id: string
   role: 'user' | 'assistant' | 'system' | 'tool'
@@ -29,6 +46,7 @@ export interface ChatMessage {
   timestamp: string
   toolName?: string
   meta?: string
+  tool?: ToolCallDetail
 }
 
 export interface RateLimitInfo {
@@ -139,8 +157,11 @@ export interface NewSessionRequest {
 }
 
 import type { SlashCommand } from './slashCommands'
+import type { ResumeSettings } from './resumeStrategy'
 
 export interface Api {
+  getResumeSettings: () => Promise<ResumeSettings>
+  setResumeSettings: (patch: Partial<ResumeSettings>) => Promise<ResumeSettings>
   listSessions: () => Promise<ClaudeSessionInfo[]>
   getTranscript: (sessionId: string, transcriptPath: string) => Promise<ChatMessage[]>
   openSession: (session: ClaudeSessionInfo, autoResume?: boolean) => Promise<SessionRuntimeState>
@@ -168,6 +189,17 @@ export type SessionEvent =
   | { type: 'runtime'; state: SessionRuntimeState }
   | { type: 'message'; sessionId: string; message: ChatMessage }
   | { type: 'tool'; sessionId: string; message: ChatMessage }
+  | {
+      type: 'tool-result'
+      sessionId: string
+      toolUseId: string
+      output: string
+      isError: boolean
+    }
   | { type: 'sessions-changed' }
+  /** A turn failed because the CLI's OAuth session is dead — offer re-login now. */
+  | { type: 'auth-failed'; sessionId: string; message: string }
+  /** A turn completed normally, so auth demonstrably works again. */
+  | { type: 'auth-ok'; sessionId: string }
   | { type: 'session-remapped'; from: string; to: string; state: SessionRuntimeState }
   | { type: 'log'; sessionId: string | null; text: string }

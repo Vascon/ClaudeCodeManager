@@ -12,6 +12,18 @@ export type ModelOption = {
   more?: boolean
 }
 
+/** Permission modes accepted by `claude --permission-mode`, in picker order. */
+export const PERMISSION_MODES: { value: string; label: string; description: string }[] = [
+  { value: 'acceptEdits', label: 'acceptEdits', description: 'Auto-accept file edits, ask for the rest' },
+  { value: 'auto', label: 'auto', description: 'Let Claude decide when to ask' },
+  { value: 'plan', label: 'plan', description: 'Plan only — no edits or commands' },
+  { value: 'manual', label: 'manual', description: 'Ask before every tool' },
+  { value: 'dontAsk', label: 'dontAsk', description: 'Never ask; skip anything that needs approval' },
+  { value: 'bypassPermissions', label: 'bypassPermissions', description: 'Run everything without asking' }
+]
+
+export const DEFAULT_PERMISSION_MODE = 'acceptEdits'
+
 /** Main list — mirrors Claude's model picker. Values are CLI aliases/names. */
 export const PRIMARY_MODELS: ModelOption[] = [
   {

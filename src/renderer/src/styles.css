@@ -289,6 +289,24 @@ button {
   align-self: flex-start;
 }
 
+/* An expired session is actionable right now — make it read that way. */
+.usage-panel-auth-expired {
+  border-color: #6b3a30;
+  background: #2a1d1a;
+}
+
+.usage-panel-auth-expired .usage-retry-btn {
+  align-self: stretch;
+  background: var(--accent);
+  color: #1a1a1a;
+  font-weight: 600;
+  text-align: center;
+}
+
+.usage-panel-auth-expired .usage-retry-btn:disabled {
+  opacity: 0.6;
+}
+
 .auth-banner {
   display: flex;
   align-items: center;
@@ -626,6 +644,130 @@ button {
   padding: 10px 12px;
   border-radius: 0 8px 8px 0;
   color: var(--text-dim);
+}
+
+/* ---- Tool calls: collapsed to one readable line, expandable to the detail ---- */
+
+.tool-call {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #1e1e1e;
+  overflow: hidden;
+}
+
+.tool-call > summary,
+.tool-call-flat {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 12.5px;
+  min-width: 0;
+}
+
+.tool-call-flat {
+  cursor: default;
+}
+
+.tool-call > summary::-webkit-details-marker {
+  display: none;
+}
+
+.tool-call > summary:hover {
+  background: #262626;
+}
+
+.tool-chevron {
+  display: inline-flex;
+  color: var(--text-dim);
+  transition: transform 0.12s ease;
+  flex: none;
+}
+
+.tool-call[open] > summary .tool-chevron {
+  transform: rotate(90deg);
+}
+
+/* Flat rows have nothing to open — keep the alignment, drop the affordance. */
+.tool-call-flat .tool-chevron {
+  visibility: hidden;
+}
+
+.tool-name {
+  color: var(--text);
+  font-weight: 600;
+  flex: none;
+}
+
+.tool-summary {
+  color: var(--text-dim);
+  font-family: var(--mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.tool-failed {
+  margin-left: auto;
+  flex: none;
+  color: #f0806c;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.tool-detail {
+  border-top: 1px solid var(--border);
+}
+
+.tool-body,
+.tool-output {
+  margin: 0;
+  padding: 10px 12px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-dim);
+}
+
+.tool-body {
+  background: #191919;
+  color: var(--text);
+}
+
+.tool-output {
+  border-top: 1px dashed var(--border);
+  max-height: 320px;
+  overflow: auto;
+}
+
+.tool-output-error {
+  color: #f0a08c;
+}
+
+/* Hanging indent so a wrapped command stays visually under its own prompt. */
+.tool-body-bash > span,
+.tool-body-diff > span {
+  display: block;
+  padding-left: 1.4em;
+  text-indent: -1.4em;
+}
+
+.bash-comment {
+  color: var(--text-dim);
+}
+
+.diff-add {
+  color: #7ee08a;
+}
+
+.diff-del {
+  color: #f0806c;
 }
 
 .empty {
@@ -1376,6 +1518,51 @@ button {
   border-radius: 8px;
   padding: 10px 12px;
   outline: none;
+}
+
+/* Checkboxes and sliders must not inherit the text-input box styling above. */
+.modal input[type='checkbox'],
+.modal input[type='range'] {
+  padding: 0;
+  border: none;
+  background: none;
+  border-radius: 0;
+}
+
+.modal input[type='checkbox'] {
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+  flex: none;
+}
+
+.setting-row {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  cursor: pointer;
+}
+
+.setting-row:hover {
+  background: #262626;
+}
+
+.setting-row > span {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 13px;
+}
+
+.setting-hint {
+  display: block;
+  font-size: 12px;
+  color: var(--text-dim);
+  line-height: 1.45;
 }
 
 .modal-actions {
