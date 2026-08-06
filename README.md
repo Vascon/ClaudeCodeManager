@@ -15,12 +15,25 @@ Works **only through the installed Claude Code CLI** for chat. Plan usage is rea
 
 ## Download
 
+**Latest: [v1.3.0](https://github.com/Vascon/ClaudeCodeManager/releases/tag/v1.3.0)** · [All releases](https://github.com/Vascon/ClaudeCodeManager/releases)
+
 | Platform | Download | Status |
 |----------|----------|--------|
 | **Windows x64** (portable) | [ClaudeCodeManager-1.3.0-windows-x64-portable.exe](https://github.com/Vascon/ClaudeCodeManager/releases/download/v1.3.0/ClaudeCodeManager-1.3.0-windows-x64-portable.exe) | Tested |
 | **Linux x64** (`.tar.gz`) | [ClaudeCodeManager-1.3.0-linux-x64.tar.gz](https://github.com/Vascon/ClaudeCodeManager/releases/download/v1.3.0/ClaudeCodeManager-1.3.0-linux-x64.tar.gz) | Needs community testing |
+| **Linux x64** (AppImage) | [ClaudeCodeManager-1.3.0-linux-x86_64.AppImage](https://github.com/Vascon/ClaudeCodeManager/releases/download/v1.3.0/ClaudeCodeManager-1.3.0-linux-x86_64.AppImage) | Needs community testing |
+| **Linux x64** (`.deb`) | [ClaudeCodeManager-1.3.0-linux-amd64.deb](https://github.com/Vascon/ClaudeCodeManager/releases/download/v1.3.0/ClaudeCodeManager-1.3.0-linux-amd64.deb) | Needs community testing |
+| **macOS** (universal DMG) | [ClaudeCodeManager-1.3.0-macos-universal.dmg](https://github.com/Vascon/ClaudeCodeManager/releases/download/v1.3.0/ClaudeCodeManager-1.3.0-macos-universal.dmg) | Needs community testing |
+| **macOS** (universal ZIP) | [ClaudeCodeManager-1.3.0-macos-universal.zip](https://github.com/Vascon/ClaudeCodeManager/releases/download/v1.3.0/ClaudeCodeManager-1.3.0-macos-universal.zip) | Needs community testing |
+| **CLI** (standalone, all platforms) | [ClaudeCodeManager-CLI-1.3.0.tar.gz](https://github.com/Vascon/ClaudeCodeManager/releases/download/v1.3.0/ClaudeCodeManager-CLI-1.3.0.tar.gz) | Needs community testing |
 
-More formats (AppImage, `.deb`, macOS) can be built from source / CI — see [Releases](https://github.com/Vascon/ClaudeCodeManager/releases) and the build scripts below.
+### All releases
+
+- **[v1.3.0](https://github.com/Vascon/ClaudeCodeManager/releases/tag/v1.3.0)** — CLI (`claude-manager`) + cost controls (latest)
+- [v1.2.1](https://github.com/Vascon/ClaudeCodeManager/releases/tag/v1.2.1) — Claude Code CLI OAuth login restore
+- [v1.2.0](https://github.com/Vascon/ClaudeCodeManager/releases/tag/v1.2.0) — model picker, AskUserQuestion, auto-resume fixes
+- [v1.1.0](https://github.com/Vascon/ClaudeCodeManager/releases/tag/v1.1.0) — plan usage limits in the sidebar
+- [v1.0.0](https://github.com/Vascon/ClaudeCodeManager/releases/tag/v1.0.0) — initial release
 
 Requires installed & logged-in [Claude Code](https://code.claude.com).
 
