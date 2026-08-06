@@ -2,7 +2,10 @@
 
 [English](#english) · [Русский](#русский)
 
-GUI for managing local [Claude Code](https://code.claude.com) sessions — tabs, chat, model/mode, slash-command picker, **plan usage limits**, and **automatic resume after the 5-hour usage limit**.
+GUI **and CLI** for managing local [Claude Code](https://code.claude.com) sessions — tabs, chat, model/mode, slash-command picker, **plan usage limits**, and **automatic resume after the 5-hour usage limit**.
+
+The `claude-manager` command runs in the current directory just like `claude`, and shares its
+settings, session handling and auto-resume logic with the desktop app — see **[docs/CLI.md](docs/CLI.md)**.
 
 Works **only through the installed Claude Code CLI** for chat. Plan usage is read with the same Claude Code login (no separate API keys). No user chat data is stored by this utility.
 
@@ -14,8 +17,8 @@ Works **only through the installed Claude Code CLI** for chat. Plan usage is rea
 
 | Platform | Download | Status |
 |----------|----------|--------|
-| **Windows x64** (portable) | [ClaudeCodeManager-1.2.1-windows-x64-portable.exe](https://github.com/Vascon/ClaudeCodeManager/releases/download/v1.2.1/ClaudeCodeManager-1.2.1-windows-x64-portable.exe) | Tested |
-| **Linux x64** (`.tar.gz`) | [ClaudeCodeManager-1.2.1-linux-x64.tar.gz](https://github.com/Vascon/ClaudeCodeManager/releases/download/v1.2.1/ClaudeCodeManager-1.2.1-linux-x64.tar.gz) | Needs community testing |
+| **Windows x64** (portable) | [ClaudeCodeManager-1.3.0-windows-x64-portable.exe](https://github.com/Vascon/ClaudeCodeManager/releases/download/v1.3.0/ClaudeCodeManager-1.3.0-windows-x64-portable.exe) | Tested |
+| **Linux x64** (`.tar.gz`) | [ClaudeCodeManager-1.3.0-linux-x64.tar.gz](https://github.com/Vascon/ClaudeCodeManager/releases/download/v1.3.0/ClaudeCodeManager-1.3.0-linux-x64.tar.gz) | Needs community testing |
 
 More formats (AppImage, `.deb`, macOS) can be built from source / CI — see [Releases](https://github.com/Vascon/ClaudeCodeManager/releases) and the build scripts below.
 
@@ -42,6 +45,22 @@ Requires installed & logged-in [Claude Code](https://code.claude.com).
 - Fast startup with skeleton loading while sessions/usage load
 - Stop button / `Esc` to cancel the current turn
 - Unit tests (`npm test`) run in CI before packaging
+
+### CLI
+
+`claude-manager` is the same manager without the window. It starts in the directory you run it
+from, streams the same tool rows and prompts, and uses **one implementation** of session
+handling, limit detection and auto-resume — settings changed in the GUI apply to it immediately.
+
+```bash
+cd ~/projects/my-app
+claude-manager                 # new session here, auto-resume on
+claude-manager -c              # continue the newest session in this directory
+claude-manager -p "run the tests and fix what breaks"
+claude-manager usage           # 5-hour / weekly plan limits
+```
+
+Install and full reference: **[docs/CLI.md](docs/CLI.md)** (Windows, Linux, macOS).
 
 ### Requirements
 
@@ -88,16 +107,24 @@ npm run pack:mac
 
 # On Windows: portable EXE + attempt Linux cross-build
 npm run pack:all
+
+# Standalone CLI archive (one build, runs on all three platforms)
+npm run dist:cli
 ```
+
+`npm run build` builds the GUI **and** the CLI; every desktop package ships the CLI in its
+resources directory.
 
 Artifacts are written to **`releases/`** locally; published downloads are on [GitHub Releases](https://github.com/Vascon/ClaudeCodeManager/releases).
 
 ### Privacy
 
-- No chat history / credentials / settings written by this app
+- No chat history or credentials written by this app
 - Auto-resume flags are **in-memory only**
 - Transcripts stay in Claude Code’s own files
 - Plan usage is fetched with the existing Claude Code OAuth login (same source as `/usage`)
+- The only file written is `manager-settings.json` (cost-control options, plus handoff notes
+  when *handoff-resume* is enabled) — shared by the GUI and the CLI; paths in [docs/CLI.md](docs/CLI.md)
 
 ### License
 
@@ -126,6 +153,23 @@ You may use, copy, modify, merge, publish, distribute, sublicense, and/or sell t
 - Быстрый старт со skeleton-загрузкой, пока подтягиваются сессии и usage
 - Кнопка Stop / `Esc` — отмена текущего хода
 - Юнит-тесты (`npm test`) в CI перед сборкой пакетов
+
+### CLI
+
+`claude-manager` — тот же менеджер, только без окна. Запускается в текущей директории,
+показывает те же карточки инструментов и запросы, и использует **одну реализацию** работы
+с сессиями, определения лимита и автовозобновления — настройки, изменённые в GUI,
+действуют в нём сразу.
+
+```bash
+cd ~/projects/my-app
+claude-manager                 # новая сессия здесь, автовозобновление включено
+claude-manager -c              # продолжить последнюю сессию в этой директории
+claude-manager -p "прогони тесты и почини что упало"
+claude-manager usage           # лимиты плана: 5 часов / неделя
+```
+
+Установка и полное описание: **[docs/CLI.md](docs/CLI.md)** (Windows, Linux, macOS).
 
 ### Требования
 
@@ -166,16 +210,23 @@ npm run pack:mac
 
 # На Windows: EXE + попытка Linux cross-build
 npm run pack:all
+
+# Отдельный архив CLI (одна сборка, работает на всех трёх платформах)
+npm run dist:cli
 ```
+
+`npm run build` собирает и GUI, и CLI; в каждый десктопный пакет CLI кладётся в ресурсы.
 
 Артефакты локально — в **`releases/`**; готовые загрузки — на [GitHub Releases](https://github.com/Vascon/ClaudeCodeManager/releases).
 
 ### Приватность
 
-- Утилита **не хранит** историю чатов, токены и настройки пользователя
+- Утилита **не хранит** историю чатов и токены
 - Флаги auto-resume только в оперативной памяти
 - Транскрипты остаются у Claude Code
 - Лимиты плана читаются через уже существующий логин Claude Code (тот же источник, что `/usage`)
+- Единственный записываемый файл — `manager-settings.json` (настройки экономии и передаточные
+  заметки, если включён *handoff-resume*); общий для GUI и CLI, пути — в [docs/CLI.md](docs/CLI.md)
 
 ### Лицензия
 

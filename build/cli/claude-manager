@@ -1,0 +1,39 @@
+#!/bin/sh
+# claude-manager launcher shipped inside the Claude Code Manager app bundle.
+#
+# The CLI is plain JavaScript, so it runs on the Electron binary the app already
+# ships (ELECTRON_RUN_AS_NODE turns Electron into a Node interpreter). That means
+# the CLI works even when Node itself is not installed.
+set -e
+
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ENTRY="$DIR/claude-manager.cjs"
+
+if [ ! -f "$ENTRY" ]; then
+  echo "claude-manager: bundle not found at $ENTRY" >&2
+  exit 1
+fi
+
+APP=""
+for candidate in \
+  "$DIR/../../MacOS/Claude Code Manager" \
+  "$DIR/../../claude-code-manager" \
+  "$DIR/../../claude-code-manager.bin"
+do
+  if [ -x "$candidate" ]; then
+    APP="$candidate"
+    break
+  fi
+done
+
+if [ -n "$APP" ]; then
+  ELECTRON_RUN_AS_NODE=1 exec "$APP" "$ENTRY" "$@"
+fi
+
+# Standalone checkout / unusual layout: fall back to Node on PATH.
+if command -v node >/dev/null 2>&1; then
+  exec node "$ENTRY" "$@"
+fi
+
+echo "claude-manager: neither the bundled app runtime nor node was found" >&2
+exit 1

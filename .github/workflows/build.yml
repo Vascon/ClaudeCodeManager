@@ -38,6 +38,8 @@ jobs:
       - run: npm run icons
       - run: npm run build
       - run: npx electron-builder --win portable --x64 --publish never
+      - name: Package standalone CLI
+        run: node scripts/pack-cli.mjs
       - name: Keep portable only
         shell: pwsh
         run: |
@@ -48,6 +50,10 @@ jobs:
         with:
           name: windows-portable
           path: releases/*portable.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-standalone
+          path: releases/ClaudeCodeManager-CLI-*.tar.gz
 
   linux:
     needs: test
@@ -62,6 +68,7 @@ jobs:
       - run: npm ci
       - run: npm run icons
       - run: npm run build
+      - run: chmod +x build/cli/claude-manager
       - run: npx electron-builder --linux AppImage deb tar.gz --x64 --publish never
       - name: Cleanup intermediates
         run: |
@@ -86,6 +93,7 @@ jobs:
       - run: npm ci
       - run: npm run icons
       - run: npm run build
+      - run: chmod +x build/cli/claude-manager
       - run: CSC_IDENTITY_AUTO_DISCOVERY=false npx electron-builder --mac dmg zip --universal --publish never
       - name: Cleanup intermediates
         run: |

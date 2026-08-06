@@ -18,8 +18,10 @@
   },
   "include": [
     "electron.vite.config.ts",
+    "vite.cli.config.ts",
     "src/main/**/*",
     "src/preload/**/*",
+    "src/cli/**/*",
     "src/shared/**/*"
   ]
 }

@@ -16,8 +16,11 @@ fi
 echo "==> Generating icons..."
 npm run icons
 
-echo "==> Building app..."
+echo "==> Building app + CLI..."
 npm run build
+
+# electron-builder copies extraResources verbatim, including the mode bit.
+chmod +x build/cli/claude-manager
 
 echo "==> Packaging macOS (dmg + zip) ${ARCH_FLAG}..."
 # CSC_IDENTITY_AUTO_DISCOVERY=false skips code signing if no cert is present

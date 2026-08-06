@@ -3,9 +3,13 @@
 
 # Shell scripts always LF (for Linux/macOS CI)
 *.sh text eol=lf
+# Extensionless POSIX launcher — CRLF here breaks the #! line on Linux/macOS
+build/cli/claude-manager text eol=lf
+bin/claude-manager.js text eol=lf
 
 # Windows scripts CRLF
 *.ps1 text eol=crlf
+*.cmd text eol=crlf
 
 # Binary
 *.png binary

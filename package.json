@@ -1,9 +1,12 @@
 {
   "name": "claude-code-manager",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "description": "GUI for managing local Claude Code sessions with 5-hour limit auto-resume",
   "desktopName": "claude-code-manager",
   "main": "./out/main/index.js",
+  "bin": {
+    "claude-manager": "./bin/claude-manager.js"
+  },
   "author": "Vascon",
   "license": "MIT",
   "homepage": "https://github.com/Vascon/ClaudeCodeManager",
@@ -24,13 +27,16 @@
   ],
   "scripts": {
     "dev": "electron-vite dev",
-    "build": "electron-vite build",
+    "build": "electron-vite build && npm run build:cli",
+    "build:cli": "vite build --config vite.cli.config.ts",
+    "cli": "npm run build:cli && node ./out/cli/claude-manager.cjs",
     "preview": "electron-vite preview",
     "start": "electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "test": "vitest run",
     "test:watch": "vitest",
     "icons": "node scripts/generate-icons.mjs",
+    "dist:cli": "npm run build:cli && node scripts/pack-cli.mjs",
     "dist:win": "npm run icons && npm run build && electron-builder --win portable --x64",
     "dist:linux": "npm run icons && npm run build && electron-builder --linux AppImage deb tar.gz --x64",
     "dist:mac": "npm run icons && npm run build && electron-builder --mac dmg zip --universal",
@@ -81,6 +87,10 @@
       {
         "from": "build/icon.png",
         "to": "icon.png"
+      },
+      {
+        "from": "out/cli/claude-manager.cjs",
+        "to": "cli/claude-manager.cjs"
       }
     ],
     "extraMetadata": {
@@ -88,6 +98,12 @@
     },
     "win": {
       "icon": "build/icon.ico",
+      "extraResources": [
+        {
+          "from": "build/cli/claude-manager.cmd",
+          "to": "cli/claude-manager.cmd"
+        }
+      ],
       "target": [
         {
           "target": "portable",
@@ -104,6 +120,12 @@
     },
     "linux": {
       "icon": "build/icon.png",
+      "extraResources": [
+        {
+          "from": "build/cli/claude-manager",
+          "to": "cli/claude-manager"
+        }
+      ],
       "category": "Development",
       "maintainer": "Vascon",
       "synopsis": "Manage local Claude Code sessions with auto-resume",
@@ -146,6 +168,12 @@
     },
     "mac": {
       "icon": "build/icon.png",
+      "extraResources": [
+        {
+          "from": "build/cli/claude-manager",
+          "to": "cli/claude-manager"
+        }
+      ],
       "category": "public.app-category.developer-tools",
       "hardenedRuntime": true,
       "gatekeeperAssess": false,
